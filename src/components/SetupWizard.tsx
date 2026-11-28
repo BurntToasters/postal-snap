@@ -57,6 +57,29 @@ function emailDomain(address: string) {
         .toLowerCase();
 }
 
+function normalizedDomain(address: string) {
+  return emailDomain(address).replace(/\.$/, "");
+}
+
+function serverPairKey(domain: string, imap: ServerConfig, smtp: ServerConfig) {
+  const endpoint = (server: ServerConfig) => [
+    server.host.trim().replace(/\.$/, "").toLowerCase(),
+    server.port,
+    server.tlsMode,
+  ];
+  return JSON.stringify([
+    normalizedDomain(domain),
+    endpoint(imap),
+    endpoint(smtp),
+  ]);
+}
+
+function serverSummary(server: ServerConfig) {
+  const security =
+    server.tlsMode === "tls" ? strings.setup.tls : strings.setup.startTls;
+  return `${server.host} · ${server.port} · ${security}`;
+}
+
 function emailLocalPart(address: string) {
   const at = address.indexOf("@");
   return at < 0 ? address.trim() : address.slice(0, at).trim();
@@ -104,9 +127,10 @@ export function SetupWizard({
   const [imap, setImap] = useState(emptyManualImap);
   const [smtp, setSmtp] = useState(emptyManualSmtp);
   const [discovery, setDiscovery] = useState<MailSettingsDiscovery>();
-  // Domain whose discovered servers fill the IMAP/SMTP fields. A password must
-  // never go to servers found for a different (for example mistyped) domain.
+  // Domain associated with the current discovery result.
   const [discoveredDomain, setDiscoveredDomain] = useState<string>();
+  const [approvedSrvEndpointKey, setApprovedSrvEndpointKey] =
+    useState<string>();
   const [discovering, setDiscovering] = useState(false);
   const [serversExpanded, setServersExpanded] = useState(false);
   const emailRef = useRef(email);
@@ -134,6 +158,28 @@ export function SetupWizard({
     }
     return trimmed;
   }, [email, provider]);
+
+  const srvDiscovery =
+    discovery?.status === "found" && discovery.source === "srv"
+      ? discovery
+      : undefined;
+  const srvExpectedEndpointKey = srvDiscovery
+    ? serverPairKey(
+        discoveredDomain ?? normalizedEmail,
+        srvDiscovery.imap,
+        srvDiscovery.smtp,
+      )
+    : undefined;
+  const srvCurrentEndpointKey = srvDiscovery
+    ? serverPairKey(normalizedEmail, imap, smtp)
+    : undefined;
+  const srvApprovalCurrent = Boolean(
+    srvExpectedEndpointKey &&
+    srvExpectedEndpointKey === srvCurrentEndpointKey &&
+    approvedSrvEndpointKey === srvExpectedEndpointKey &&
+    normalizedDomain(normalizedEmail) ===
+      normalizedDomain(discoveredDomain ?? ""),
+  );
 
   const request = useMemo<AccountSetupRequest>(() => {
     const foundProvider = discovery?.status === "found" ? discovery : undefined;
@@ -217,6 +263,7 @@ export function SetupWizard({
 
   function forgetDiscoveredServers(username: string) {
     setDiscovery(undefined);
+    setApprovedSrvEndpointKey(undefined);
     setServersExpanded(false);
     if (discoveredDomain === undefined) return;
     setDiscoveredDomain(undefined);
@@ -236,6 +283,7 @@ export function SetupWizard({
     setHelpLinkNotice(undefined);
     setDiscovery(undefined);
     setDiscoveredDomain(undefined);
+    setApprovedSrvEndpointKey(undefined);
     setServersExpanded(false);
     if (next === "protonBridge") {
       setImap({ host: "127.0.0.1", port: 1143, tlsMode: "startTls", username });
@@ -253,6 +301,7 @@ export function SetupWizard({
     setCertificateReference(undefined);
     setDiscovery(undefined);
     setDiscoveredDomain(undefined);
+    setApprovedSrvEndpointKey(undefined);
     setServersExpanded(false);
     setImap(emptyManualImap(""));
     setSmtp(emptyManualSmtp(""));
@@ -269,6 +318,7 @@ export function SetupWizard({
     setDiscovering(true);
     setStatus(undefined);
     setDiscovery(undefined);
+    setApprovedSrvEndpointKey(undefined);
     try {
       if (/@(proton\.me|protonmail\.com|protonmail\.ch|pm\.me)$/i.test(query)) {
         chooseProvider("protonBridge");
@@ -281,6 +331,14 @@ export function SetupWizard({
       setDiscovery(found);
       if (found.status === "found") {
         setDiscoveredDomain(emailDomain(query));
+        if (found.source === "srv") {
+          if (discoveredDomain !== undefined) {
+            setImap(emptyManualImap(query));
+            setSmtp(emptyManualSmtp(query));
+          }
+          setServersExpanded(false);
+          return true;
+        }
         setImap(found.imap);
         setSmtp(found.smtp);
         const expandForCustomDomain =
@@ -351,13 +409,50 @@ export function SetupWizard({
       }
       return next;
     };
+    if (srvDiscovery) setApprovedSrvEndpointKey(undefined);
     if (kind === "imap") setImap(apply);
     else setSmtp(apply);
+  }
+
+  function chooseSrvDiscovery(approve: boolean) {
+    if (!srvDiscovery) return;
+    if (!approve) {
+      setApprovedSrvEndpointKey(undefined);
+      return;
+    }
+    const domain = normalizedDomain(normalizedEmail);
+    setImap(srvDiscovery.imap);
+    setSmtp(srvDiscovery.smtp);
+    setApprovedSrvEndpointKey(
+      serverPairKey(domain, srvDiscovery.imap, srvDiscovery.smtp),
+    );
+    setServersExpanded(true);
+  }
+
+  function enterManualServerSettings() {
+    const domain = normalizedDomain(normalizedEmail);
+    const selectedSrvPair =
+      srvDiscovery &&
+      serverPairKey(domain, imap, smtp) ===
+        serverPairKey(domain, srvDiscovery.imap, srvDiscovery.smtp);
+    setDiscovery({ status: "notFound", domain });
+    setDiscoveredDomain(undefined);
+    setApprovedSrvEndpointKey(undefined);
+    setServersExpanded(false);
+    if (selectedSrvPair) {
+      const username = normalizedEmail.trim();
+      setImap(emptyManualImap(username));
+      setSmtp(emptyManualSmtp(username));
+    }
   }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!provider || testing) return;
+    if (srvDiscovery && !srvApprovalCurrent) {
+      setStatus({ kind: "error", text: strings.setup.srvApprovalRequired });
+      return;
+    }
     if (
       provider === "manual" &&
       !imap.host.trim() &&
@@ -786,6 +881,40 @@ export function SetupWizard({
             {setupHint}
           </p>
         ) : null}
+        {srvDiscovery ? (
+          <div className="server-summary srv-discovery-summary">
+            <p>
+              {strings.setup.srvDiscoveryWarning(
+                normalizedDomain(normalizedEmail),
+              )}
+            </p>
+            <dl>
+              <div>
+                <dt>{strings.setup.incoming}</dt>
+                <dd>{serverSummary(srvDiscovery.imap)}</dd>
+              </div>
+              <div>
+                <dt>{strings.setup.outgoing}</dt>
+                <dd>{serverSummary(srvDiscovery.smtp)}</dd>
+              </div>
+            </dl>
+            <label className="srv-approval-label">
+              <input
+                type="checkbox"
+                checked={srvApprovalCurrent}
+                onChange={(event) => chooseSrvDiscovery(event.target.checked)}
+              />
+              <span>{strings.setup.srvApprovalLabel}</span>
+            </label>
+            <button
+              className="text-button srv-manual-entry"
+              type="button"
+              onClick={enterManualServerSettings}
+            >
+              {strings.setup.srvManualEntry}
+            </button>
+          </div>
+        ) : null}
         <div className="form-grid two-columns">
           <label>
             {strings.setup.yourName}
@@ -1028,7 +1157,7 @@ export function SetupWizard({
         <button
           className="primary-button full-button"
           type="submit"
-          disabled={testing}
+          disabled={testing || Boolean(srvDiscovery && !srvApprovalCurrent)}
         >
           {testing ? strings.setup.connecting : strings.setup.connect}
         </button>

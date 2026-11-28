@@ -369,7 +369,8 @@ describe("settings IPC serialization", () => {
       ["choose_attachments", () => api.chooseAttachments("acc", false)],
       [
         "fetch_remote_image",
-        () => api.fetchRemoteImage("https://example.test/image.png"),
+        () =>
+          api.fetchRemoteImage("https://example.test/image.png", 1024, 2048),
       ],
       [
         "inspect_external_url",

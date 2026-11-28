@@ -22,14 +22,14 @@ pub fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> CommandResult<AppSettings> {
-    let current = state.settings.get()?;
-    crate::settings::require_threat_off_confirm(&current, &settings, confirm_token.as_deref())?;
     // The client round-trips everything it loaded, so keys can race an
     // account removal and resurrect entries the client never saw. Prune
     // server-side; the frontend prune stays as fast feedback only.
     let mut settings = settings;
     prune_removed_account_keys(&mut settings, &state.db)?;
-    let saved = state.settings.save(settings)?;
+    let saved = state
+        .settings
+        .save_with_threat_confirmation(settings, confirm_token.as_deref())?;
     crate::tray::sync(&app, saved.close_to_tray);
     Ok(saved)
 }

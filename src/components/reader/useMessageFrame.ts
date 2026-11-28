@@ -172,6 +172,7 @@ export function useMessageFrame({
       messageAccountId,
       messageId,
       inlineAttachments,
+      () => contentOperation.current === operation,
     ).then(() => {
       if (contentOperation.current === operation)
         setLoadedHtml({

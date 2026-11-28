@@ -221,7 +221,7 @@ impl Database {
             .map_err(db_error)?;
         transaction
             .execute(
-                "UPDATE messages SET preview='',text_body='',html_body=NULL,raw_message=X'',body_bytes=0,body_partial=0,
+                "UPDATE messages SET preview='',calendar_json=NULL,has_calendar=0,text_body='',html_body=NULL,raw_message=X'',body_bytes=0,body_partial=0,
                  prefetch_failures=0,prefetch_retry_at=NULL",
                 [],
             )
@@ -236,7 +236,7 @@ impl Database {
         let transaction = conn.transaction().map_err(db_error)?;
         clear_bodies(
             &transaction,
-            "account_id=?1 AND (body_bytes>0 OR body_partial=1)",
+            "account_id=?1",
             params![account_id],
         )?;
         transaction.commit().map_err(db_error)
@@ -478,7 +478,7 @@ fn clear_bodies(
     transaction
         .execute(
             &format!(
-                "UPDATE messages SET text_body='',html_body=NULL,raw_message=X'',body_bytes=0,body_partial=0 WHERE {filter}"
+                "UPDATE messages SET preview='',calendar_json=NULL,has_calendar=0,text_body='',html_body=NULL,raw_message=X'',body_bytes=0,body_partial=0,prefetch_failures=0,prefetch_retry_at=NULL WHERE {filter}"
             ),
             parameters,
         )

@@ -44,6 +44,35 @@ use crate::{
 /// while more work remains, yielding to user actions in between.
 const PREFETCH_TOTAL_BYTES: u64 = MAX_MESSAGE_BYTES as u64;
 
+/// Unrequested FETCH rows are normally flags or mailbox updates. Bound their
+/// count and any body bytes before continuing to drain a requested fetch.
+const MAX_UNSOLICITED_FETCH_BYTES: usize = 1024 * 1024;
+const MAX_UNSOLICITED_FETCH_ROWS: usize = 256;
+const PREFETCH_TOTAL_WIRE_BYTES: u64 = PREFETCH_TOTAL_BYTES + MAX_UNSOLICITED_FETCH_BYTES as u64;
+
+#[derive(Default)]
+struct UnsolicitedFetchBudget {
+    rows: usize,
+    bytes: usize,
+}
+
+impl UnsolicitedFetchBudget {
+    fn admit(&mut self, bytes: usize) -> bool {
+        let Some(rows) = self.rows.checked_add(1) else {
+            return false;
+        };
+        let Some(total) = self.bytes.checked_add(bytes) else {
+            return false;
+        };
+        if rows > MAX_UNSOLICITED_FETCH_ROWS || total > MAX_UNSOLICITED_FETCH_BYTES {
+            return false;
+        }
+        self.rows = rows;
+        self.bytes = total;
+        true
+    }
+}
+
 /// Bodies requested per prefetch command, so each round trip stays short and
 /// the pass can yield to waiting user actions between batches.
 const PREFETCH_BATCH: u32 = 10;
@@ -456,6 +485,7 @@ async fn yield_point<H: SyncHooks>(
 /// Per-pass download allowance shared by every folder.
 struct PassBudget {
     remaining: u64,
+    wire_remaining: u64,
     /// Bytes the account may still add before reaching 90% of its cap.
     cap_room: Option<u64>,
 }
@@ -464,6 +494,7 @@ impl PassBudget {
     fn available(&self) -> u64 {
         self.cap_room
             .map_or(self.remaining, |room| self.remaining.min(room))
+            .min(self.wire_remaining)
     }
 
     fn consume(&mut self, bytes: u64) {
@@ -471,6 +502,10 @@ impl PassBudget {
         if let Some(room) = self.cap_room.as_mut() {
             *room = room.saturating_sub(bytes);
         }
+    }
+
+    fn consume_wire(&mut self, bytes: u64) {
+        self.wire_remaining = self.wire_remaining.saturating_sub(bytes);
     }
 }
 
@@ -547,6 +582,7 @@ pub async fn sync_account_scoped<H: SyncHooks>(
     let usage = db.account_cache_usage(account_id, policy.max_bytes)?;
     let mut budget = PassBudget {
         remaining: PREFETCH_TOTAL_BYTES,
+        wire_remaining: PREFETCH_TOTAL_WIRE_BYTES,
         cap_room: (policy.max_bytes > 0)
             .then(|| (policy.max_bytes / 10 * 9).saturating_sub(usage.bytes)),
     };
@@ -908,7 +944,13 @@ async fn sync_folder<H: SyncHooks>(
                 vanished = sync_changed_flags(lease, db, mailbox_id, low, known).await?;
             }
         }
-        if decide_expunge_path(vanished.as_ref(), expunge_suspected) == ExpungePath::Reconcile {
+        if should_reconcile_expunges(
+            folder_condstore,
+            purged,
+            meta_modseq,
+            vanished.as_ref(),
+            expunge_suspected,
+        ) {
             reconcile_expunges(lease, db, mailbox_id).await?;
         }
         db.set_highest_modseq(mailbox_id, modseq_before_fetch)?;
@@ -922,6 +964,15 @@ async fn sync_folder<H: SyncHooks>(
             FlagScan::Full,
         )
         .await?;
+        if should_reconcile_expunges(
+            folder_condstore,
+            purged,
+            meta_modseq,
+            None,
+            expunge_suspected,
+        ) {
+            reconcile_expunges(lease, db, mailbox_id).await?;
+        }
         db.set_highest_modseq(mailbox_id, modseq_before_fetch)?;
     } else if flag_scan != FlagScan::Skip || expunge_suspected {
         // Only a full scan can find an expunge anywhere in the folder.
@@ -931,6 +982,15 @@ async fn sync_folder<H: SyncHooks>(
             flag_scan
         };
         full_flag_scan(lease, db, account_id, &folder.name, mailbox_id, scope).await?;
+        if should_reconcile_expunges(
+            folder_condstore,
+            purged,
+            meta_modseq,
+            None,
+            expunge_suspected,
+        ) {
+            reconcile_expunges(lease, db, mailbox_id).await?;
+        }
         db.set_highest_modseq(mailbox_id, None)?;
     }
     let committed_uid_next = if catch_up_incomplete {
@@ -1363,6 +1423,25 @@ async fn reconcile_expunges(
     Ok(())
 }
 
+/// Use VANISHED only when its plan is complete. Otherwise reconcile against
+/// UID SEARCH when the server count suggests cached rows may have disappeared.
+pub(super) fn should_reconcile_expunges(
+    folder_condstore: bool,
+    purged: bool,
+    meta_modseq: Option<u64>,
+    vanished: Option<&VanishedPlan>,
+    expunge_suspected: bool,
+) -> bool {
+    if purged {
+        return false;
+    }
+    if folder_condstore && meta_modseq.is_some() {
+        decide_expunge_path(vanished, expunge_suspected) == ExpungePath::Reconcile
+    } else {
+        expunge_suspected
+    }
+}
+
 /// Download bodies for the next candidates in this folder. Returns whether
 /// candidates remain after this pass.
 async fn prefetch_bodies<H: SyncHooks>(
@@ -1394,9 +1473,9 @@ async fn prefetch_bodies<H: SyncHooks>(
         if candidates.is_empty() {
             return Ok(false);
         }
-        let consumed =
-            download_body_batch(lease, db, mailbox_id, uid_validity, &candidates).await?;
-        budget.consume(consumed.max(1));
+        let fetched = download_body_batch(lease, db, mailbox_id, uid_validity, &candidates).await?;
+        budget.consume(fetched.consumed.max(1));
+        budget.consume_wire(fetched.response_bytes);
     }
 }
 
@@ -1533,6 +1612,14 @@ struct BatchState {
     delivered: HashSet<u32>,
     repair_ids: Vec<String>,
     consumed: u64,
+    response_bytes: u64,
+    response_rows: usize,
+    max_response_rows: usize,
+}
+
+struct BodyBatchResult {
+    consumed: u64,
+    response_bytes: u64,
 }
 
 /// Candidate rows for one prefetch batch, keyed by UID.
@@ -1547,7 +1634,7 @@ async fn download_body_batch(
     mailbox_id: i64,
     uid_validity: u32,
     candidates: &[(u32, String, u64)],
-) -> Result<u64, String> {
+) -> Result<BodyBatchResult, String> {
     let keep_offline = db.keep_attachments_offline();
     let rows: HashMap<u32, BatchRow> = candidates
         .iter()
@@ -1566,7 +1653,13 @@ async fn download_body_batch(
             let size = rows.get(uid).map_or(0, |row| row.size);
             body_fetch_for(size, keep_offline) == BodyFetch::Partial
         });
-    let mut state = BatchState::default();
+    let mut state = BatchState {
+        max_response_rows: candidates
+            .len()
+            .saturating_mul(2)
+            .saturating_add(MAX_UNSOLICITED_FETCH_ROWS),
+        ..BatchState::default()
+    };
     let mut whole = full;
     let mut continuing_parse = HashSet::new();
     if !partial.is_empty() {
@@ -1618,7 +1711,10 @@ async fn download_body_batch(
             db.record_prefetch_failure(mailbox_id, *uid)?;
         }
     }
-    Ok(state.consumed)
+    Ok(BodyBatchResult {
+        consumed: state.consumed,
+        response_bytes: state.response_bytes,
+    })
 }
 
 fn settle_abandoned_continuing_parses(
@@ -1666,17 +1762,40 @@ async fn fetch_body_group(
         let Some(item) = next else {
             break;
         };
-        let (Some(uid), Some(raw)) = (item.uid, item.body()) else {
+        state.response_rows = state.response_rows.saturating_add(1);
+        if state.response_rows > state.max_response_rows {
+            return Err("Message prefetch returned too many response rows.".into());
+        }
+        let uid = item.uid;
+        let raw = item.body();
+        let expected_uid = uid.is_some_and(|uid| rows.contains_key(&uid));
+        let row_bytes = raw.map_or(0, |bytes| bytes.len());
+        let row_limit = if expected_uid {
+            MAX_MESSAGE_BYTES
+        } else {
+            MAX_UNSOLICITED_FETCH_BYTES
+        };
+        if row_bytes > row_limit {
+            return Err("Message prefetch exceeded its response limit.".into());
+        }
+        state.response_bytes = state
+            .response_bytes
+            .checked_add(row_bytes as u64)
+            .filter(|total| *total <= PREFETCH_TOTAL_WIRE_BYTES)
+            .ok_or_else(|| "Message prefetch exceeded its response limit.".to_string())?;
+        if !expected_uid {
+            continue;
+        }
+        let Some((uid, raw)) = uid.zip(raw) else {
             continue;
         };
-        // The delivered length decides, never the declared RFC822.SIZE, and
-        // the cumulative budget stops a hostile server from filling memory or
-        // the database. Over-budget bodies are drained and dropped.
+        // The delivered length decides, never the declared RFC822.SIZE.
+        // Over-budget data stops this command and its session is discarded.
         if !state
             .budget
             .admit(raw.len(), MAX_MESSAGE_BYTES, PREFETCH_TOTAL_BYTES as usize)
         {
-            continue;
+            return Err("Message prefetch exceeded its body limit.".into());
         }
         let partial = response_is_partial(fetch, raw.len());
         let (seen, flagged) = system_flags(&item);
@@ -2467,26 +2586,7 @@ pub async fn download_message(
             ));
         }
         let body_query = body_fetch_query("UID FLAGS RFC822.SIZE INTERNALDATE");
-        let mut rows = tokio::time::timeout(download_timeout(expected_size), async {
-            lease
-                .uid_fetch(uid.to_string(), body_query)
-                .await
-                .map_err(|error| redact_error(&error, "Message download"))?
-                .try_collect::<Vec<_>>()
-                .await
-                .map_err(|error| redact_error(&error, "Message download"))
-        })
-        .await
-        .map_err(|_| MailError::connection("Message download timed out."))?
-        .map_err(MailError::from)?;
-        // Unsolicited FETCH lines for other messages may share the response.
-        let index = rows
-            .iter()
-            .rposition(|row| row.uid == Some(uid) && row.body().is_some())
-            .ok_or_else(|| {
-                MailError::from("This message is no longer available on the server.".to_string())
-            })?;
-        let item = rows.swap_remove(index);
+        let item = fetch_one_body(&mut lease, uid, body_query, expected_size).await?;
         let raw = item.body().ok_or_else(|| {
             MailError::from("The mail server did not return this message.".to_string())
         })?;
@@ -2507,7 +2607,7 @@ pub async fn download_message(
     .await;
     match result {
         Ok(parsed) => {
-            lease.release();
+            lease.discard();
             Ok(parsed)
         }
         Err(error) => {
@@ -2603,7 +2703,7 @@ pub(crate) async fn download_partial_message(
     .await;
     match result {
         Ok(fetched) => {
-            lease.release();
+            lease.discard();
             Ok(fetched)
         }
         Err(error) => {
@@ -2620,26 +2720,45 @@ async fn fetch_one_body(
     query: String,
     expected_size: u64,
 ) -> Result<async_imap::types::Fetch, MailError> {
-    let mut rows = tokio::time::timeout(download_timeout(expected_size), async {
-        lease
+    let fetch = async {
+        let mut fetched = lease
             .uid_fetch(uid.to_string(), query)
             .await
-            .map_err(|error| redact_error(&error, "Message download"))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|error| redact_error(&error, "Message download"))
-    })
-    .await
-    .map_err(|_| MailError::connection("Message download timed out."))?
-    .map_err(MailError::from)?;
-    // Unsolicited FETCH lines for other messages may share the response.
-    let index = rows
-        .iter()
-        .rposition(|row| row.uid == Some(uid) && row.body().is_some())
-        .ok_or_else(|| {
-            MailError::from("This message is no longer available on the server.".to_string())
-        })?;
-    Ok(rows.swap_remove(index))
+            .map_err(|error| redact_error(&error, "Message download"))?;
+        let mut unsolicited = UnsolicitedFetchBudget::default();
+        loop {
+            let Some(item) = fetched
+                .try_next()
+                .await
+                .map_err(|error| redact_error(&error, "Message download"))?
+            else {
+                return Err(MailError::from(
+                    "This message is no longer available on the server.".to_string(),
+                ));
+            };
+            if item.uid == Some(uid) {
+                if let Some(raw) = item.body() {
+                    if raw.len() > MAX_MESSAGE_BYTES {
+                        return Err(MailError::new(
+                            FailureKind::TooLarge,
+                            "This message is too large to download safely.",
+                        ));
+                    }
+                    // Stop after the requested row. The caller discards this
+                    // connection because the tagged completion is unread.
+                    return Ok(item);
+                }
+            }
+            if !unsolicited.admit(item.body().map_or(0, |bytes| bytes.len())) {
+                return Err(MailError::connection(
+                    "The mail server returned too many unrelated responses.",
+                ));
+            }
+        }
+    };
+    tokio::time::timeout(download_timeout(expected_size), fetch)
+        .await
+        .map_err(|_| MailError::connection("Message download timed out."))?
 }
 
 /// Body request for a message. A partial request asks for the first
@@ -2664,12 +2783,27 @@ mod tests {
     use super::{
         folders_from_listing, plan_new_uid_chunks, refresh_window_start,
         should_purge_stale_generation, validate_sync_status, ServerHitFilter,
-        INITIAL_MESSAGE_BATCH,
+        UnsolicitedFetchBudget, INITIAL_MESSAGE_BATCH, MAX_UNSOLICITED_FETCH_BYTES,
+        MAX_UNSOLICITED_FETCH_ROWS,
     };
     use crate::mail::list_status::ListedName;
     use crate::models::ProviderKind;
     use async_imap::types::Mailbox;
     use std::collections::HashMap;
+
+    #[test]
+    fn unsolicited_fetch_rows_have_cumulative_byte_and_row_limits() {
+        let mut bytes = UnsolicitedFetchBudget::default();
+        assert!(bytes.admit(MAX_UNSOLICITED_FETCH_BYTES / 2));
+        assert!(bytes.admit(MAX_UNSOLICITED_FETCH_BYTES / 2));
+        assert!(!bytes.admit(1));
+
+        let mut rows = UnsolicitedFetchBudget::default();
+        for _ in 0..MAX_UNSOLICITED_FETCH_ROWS {
+            assert!(rows.admit(0));
+        }
+        assert!(!rows.admit(0));
+    }
 
     fn listed(name: &str, attributes: &[&str]) -> ListedName {
         ListedName {

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use futures_util::TryStreamExt;
 
 use super::keywords::{
@@ -1170,83 +1172,80 @@ pub async fn empty_folder(
         session.release();
         return Ok(());
     }
-    // A range, not a comma list: a folder with tens of thousands of messages
-    // would otherwise exceed server command-length limits.
-    let newest = all_uids.iter().copied().max().unwrap_or(1);
-    let set = format!("1:{newest}");
-    tokio::time::timeout(IMAP_COMMAND_TIMEOUT, async {
-        session
-            .uid_store(set.clone(), "+FLAGS.SILENT (\\Deleted)")
-            .await
-            .map_err(|error| redact_error(&error, "Folder empty"))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|error| redact_error(&error, "Folder empty"))
-    })
-    .await
-    .map_err(|_| "Emptying the folder timed out.".to_string())??;
-    // Messages with queued moves hide in Trash; unflag them so the expunge
-    // below cannot destroy a move that has not replayed yet.
-    if !protected_uids.is_empty() {
-        let protected = protected_uids
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        tokio::time::timeout(IMAP_COMMAND_TIMEOUT, async {
+    let sets = empty_folder_uid_sets(&all_uids, protected_uids)?;
+    if sets.is_empty() {
+        session.release();
+        return Ok(());
+    }
+    let capabilities = tokio::time::timeout(IMAP_COMMAND_TIMEOUT, session.capabilities())
+        .await
+        .map_err(|_| "Emptying the folder timed out.".to_string())?
+        .map_err(|error| redact_error(&error, "Folder empty"))?;
+    if !capabilities.has_str("UIDPLUS") {
+        session.release();
+        return Err("This mail server cannot safely empty the folder.".into());
+    }
+    for set in sets {
+        let flagged = tokio::time::timeout(IMAP_COMMAND_TIMEOUT, async {
             session
-                .uid_store(protected, "-FLAGS.SILENT (\\Deleted)")
+                .uid_store(set.clone(), "+FLAGS.SILENT (\\Deleted)")
                 .await
                 .map_err(|error| redact_error(&error, "Folder empty"))?
                 .try_collect::<Vec<_>>()
                 .await
                 .map_err(|error| redact_error(&error, "Folder empty"))
         })
-        .await
-        .map_err(|_| "Emptying the folder timed out.".to_string())??;
-    }
-    let uid_expunge = tokio::time::timeout(empty_folder_timeout(), async {
-        session
-            .uid_expunge(set)
-            .await
-            .map_err(|error| redact_error(&error, "Folder empty"))?
-            .try_collect::<Vec<_>>()
-            .await
-            .map_err(|error| redact_error(&error, "Folder empty"))
-    })
-    .await;
-    match uid_expunge {
-        Ok(Ok(_)) => {}
-        Err(_) => {
-            session.discard();
-            return Err("Emptying the folder timed out.".to_string());
+        .await;
+        match flagged {
+            Ok(Ok(_)) => {}
+            Err(_) => {
+                session.discard();
+                return Err("Emptying the folder timed out.".into());
+            }
+            Ok(Err(error)) => {
+                session.discard();
+                return Err(error);
+            }
         }
-        Ok(Err(_)) => {
-            let fallback = tokio::time::timeout(IMAP_COMMAND_TIMEOUT, async {
-                session
-                    .expunge()
-                    .await
-                    .map_err(|error| redact_error(&error, "Folder empty"))?
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .map_err(|error| redact_error(&error, "Folder empty"))
-            })
-            .await;
-            match fallback {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    session.discard();
-                    return Err(error);
-                }
-                Err(_) => {
-                    session.discard();
-                    return Err("Emptying the folder timed out.".to_string());
-                }
+        let expunged = tokio::time::timeout(empty_folder_timeout(), async {
+            session
+                .uid_expunge(set)
+                .await
+                .map_err(|error| redact_error(&error, "Folder empty"))?
+                .try_collect::<Vec<_>>()
+                .await
+                .map_err(|error| redact_error(&error, "Folder empty"))
+        })
+        .await;
+        match expunged {
+            Ok(Ok(_)) => {}
+            Err(_) => {
+                session.discard();
+                return Err("Emptying the folder timed out.".into());
+            }
+            Ok(Err(error)) => {
+                session.discard();
+                return Err(error);
             }
         }
     }
     session.release();
     Ok(())
+}
+
+fn empty_folder_uid_sets(all_uids: &[u32], protected_uids: &[u32]) -> Result<Vec<String>, String> {
+    if all_uids.contains(&0) {
+        return Err("The server returned an invalid message identity.".into());
+    }
+    let protected = protected_uids.iter().copied().collect::<HashSet<_>>();
+    let mut approved = all_uids
+        .iter()
+        .copied()
+        .filter(|uid| !protected.contains(uid))
+        .collect::<Vec<_>>();
+    approved.sort_unstable();
+    approved.dedup();
+    approved.chunks(200).map(uid_set).collect()
 }
 
 /// Compressed UID range string (`1:3,5,7:9`) for STORE / COPY / EXPUNGE.
@@ -1424,7 +1423,7 @@ pub async fn mark_folder_read(
 
 #[cfg(test)]
 mod tests {
-    use super::{header_message_id_search, quote_imap_search, uid_set};
+    use super::{empty_folder_uid_sets, header_message_id_search, quote_imap_search, uid_set};
 
     // Failure modes for the dedupe SEARCH built from a Message-ID:
     // 1. CR or LF would split the IMAP command and inject a new command.
@@ -1481,6 +1480,119 @@ mod tests {
         assert!(uid_set(&[]).is_err());
         assert!(uid_set(&[0, 2]).is_err());
         assert!(uid_set(&[1; 201]).is_err());
+    }
+
+    #[test]
+    fn empty_folder_plan_excludes_protected_uids_before_store_and_expunge() {
+        // Failure modes:
+        // 1. A protected UID is in the range marked \Deleted.
+        // 2. UID EXPUNGE receives a wider set than the approved deletions.
+        // 3. A large folder creates an overlong IMAP UID set.
+        assert_eq!(
+            empty_folder_uid_sets(&[1, 2, 3, 4, 5], &[2, 5]).unwrap(),
+            vec!["1,3:4"]
+        );
+        assert!(empty_folder_uid_sets(&[2, 4], &[2, 4]).unwrap().is_empty());
+
+        let large = (1..=401).collect::<Vec<_>>();
+        let sets = empty_folder_uid_sets(&large, &[]).unwrap();
+        assert_eq!(sets.len(), 3);
+        assert_eq!(sets[0], "1:200");
+        assert_eq!(sets[1], "201:400");
+        assert_eq!(sets[2], "401");
+    }
+
+    fn empty_folder_test_account(port: u16) -> crate::models::AccountRecord {
+        use crate::models::{
+            AccountRecord, AccountSummary, BodyFormat, ProviderKind, ServerConfig, TlsMode,
+        };
+        let server = ServerConfig {
+            host: "127.0.0.1".into(),
+            port,
+            tls_mode: TlsMode::Tls,
+            username: "fixture@example.test".into(),
+            trusted_certificate: Some(crate::mail::test_tls::CERT_PEM.into()),
+        };
+        AccountRecord {
+            summary: AccountSummary {
+                notify_new_mail: true,
+                id: format!("b7-empty-{}", uuid::Uuid::new_v4()),
+                provider: ProviderKind::ProtonBridge,
+                provider_id: None,
+                app_password_policy: None,
+                app_password_url: None,
+                password_format: None,
+                email: "fixture@example.test".into(),
+                display_name: "Fixture".into(),
+                sync_state: "idle".into(),
+                error: None,
+                aliases: vec![],
+                auth_method: "password".into(),
+                signature: String::new(),
+                signature_html: String::new(),
+                reply_to: String::new(),
+                color: None,
+                default_body_format: BodyFormat::Plain,
+            },
+            imap: server.clone(),
+            smtp: server,
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_folder_without_uidplus_refuses_before_flagging_messages() {
+        // Failure modes: the client marks mail before learning UID EXPUNGE is
+        // unavailable, or falls back to mailbox-wide EXPUNGE.
+        let (port, command_log, server) = crate::mail::test_tls::spawn_imap_server(|tag, verb, rest| {
+            let tag = tag.to_string();
+            let verb = verb.to_string();
+            let rest = rest.to_string();
+            Box::pin(async move {
+                let upper = rest.to_ascii_uppercase();
+                let reply = match verb.as_str() {
+                    "CAPABILITY" => format!("* CAPABILITY IMAP4rev1\r\n{tag} OK done\r\n").into_bytes(),
+                    "LOGIN" => format!("{tag} OK logged in\r\n").into_bytes(),
+                    "SELECT" | "EXAMINE" => format!(
+                        "* 2 EXISTS\r\n* OK [UIDVALIDITY 7]\r\n* OK [UIDNEXT 3]\r\n* OK [PERMANENTFLAGS (\\Seen \\Deleted)]\r\n{tag} OK selected\r\n"
+                    )
+                    .into_bytes(),
+                    "UID" if upper.starts_with("UID SEARCH") => {
+                        format!("* SEARCH 1 2\r\n{tag} OK search\r\n").into_bytes()
+                    }
+                    _ => format!("{tag} OK ok\r\n").into_bytes(),
+                };
+                Some(reply)
+            })
+        })
+        .await;
+        let account = empty_folder_test_account(port);
+        crate::mail::pool::forget(&account.summary.id);
+
+        let result = super::empty_folder(&account, "pw", "Trash", Some(7), &[2]).await;
+        assert_eq!(
+            result.unwrap_err(),
+            "This mail server cannot safely empty the folder."
+        );
+        let commands = command_log.lock().unwrap().clone();
+        assert!(commands
+            .iter()
+            .any(|command| command.contains(" CAPABILITY")));
+        assert!(commands
+            .iter()
+            .any(|command| command.contains(" SELECT Trash")));
+        assert!(commands
+            .iter()
+            .any(|command| command.contains(" UID SEARCH ALL")));
+        assert!(!commands
+            .iter()
+            .any(|command| command.contains(" UID STORE ")));
+        assert!(!commands
+            .iter()
+            .any(|command| command.ends_with(" UID EXPUNGE")));
+        assert!(!commands.iter().any(|command| command.ends_with(" EXPUNGE")));
+
+        crate::mail::pool::forget(&account.summary.id);
+        server.abort();
     }
 
     #[tokio::test]

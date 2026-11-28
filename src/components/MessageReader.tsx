@@ -456,7 +456,10 @@ export function MessageReader({
       });
       return;
     }
-    if (options.httpsUrl) await handleExternalLink(options.httpsUrl);
+    if (options.httpsUrl) {
+      const outcome = await inspectAndOpenExternalLink(options.httpsUrl);
+      if (outcome === "failed") setError(strings.reader.unsubscribePageFailed);
+    }
   }
 
   async function chooseReceipt(send: boolean) {

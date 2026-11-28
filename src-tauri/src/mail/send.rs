@@ -207,7 +207,7 @@ fn strip_bcc_headers(raw: &[u8]) -> Result<Vec<u8>, String> {
     let limit = raw.len().min(MAX_REDIRECT_HEADER_BYTES);
     let mut out = Vec::with_capacity(raw.len());
     let mut position = 0;
-    // True while inside a Bcc field, including its folded lines.
+    // True while inside a Bcc or Resent-Bcc field, including folded lines.
     let mut skipping = false;
     loop {
         if position >= raw.len() {
@@ -243,7 +243,8 @@ fn header_name_is_bcc(line: &[u8]) -> bool {
     let Some(colon) = line.iter().position(|&byte| byte == b':') else {
         return false;
     };
-    line[..colon].trim_ascii().eq_ignore_ascii_case(b"bcc")
+    let name = line[..colon].trim_ascii();
+    name.eq_ignore_ascii_case(b"bcc") || name.eq_ignore_ascii_case(b"resent-bcc")
 }
 
 fn header_block_end(bytes: &[u8]) -> usize {
@@ -2028,24 +2029,24 @@ mod plain_tests {
         // Failure modes:
         // 1. A Bcc header in the original header block reaches the output.
         // 2. Mixed-case names (BCC :, bcc:) survive.
-        // 3. Folded Bcc continuation lines survive.
+        // 3. Resent-Bcc fields or folded lines survive.
         // 4. Bare LF headers are missed.
-        // 5. A Bcc-looking line in the body is stripped.
+        // 5. Bcc-looking body lines are stripped or changed.
         // 6. Other headers such as X-Bcc-Note are stripped.
         // 7. A header block with no end inside the bound is sent.
         let message = draft(BodyFormat::Plain, "ignored");
-        let raw = b"From: ada@example.com\r\nBCC : leak1@example.com\r\nSubject: Picnic\r\nbcc: leak2@example.com,\r\n\tleak3@example.com\r\nX-Bcc-Note: keep\r\n\r\nBody line\r\nBcc: body-keep@example.com\r\n";
+        let raw = b"From: ada@example.com\r\nBCC : leak1@example.com\r\nSubject: Picnic\r\nbcc: leak2@example.com,\r\n\tleak3@example.com\r\nresent-bcc : leak4@example.com,\r\n\tleak5@example.com\r\nResent-Bcc: leak6@example.com\r\nX-Bcc-Note: keep\r\n\r\nBody line\r\nBcc: body-keep@example.com\r\nResent-Bcc: body-keep@example.com\r\n";
         let prepared = prepare_redirect(&account(), &message, raw).unwrap();
         let text = String::from_utf8(prepared.bytes.clone()).unwrap();
         let lower = text.to_ascii_lowercase();
-        assert!(!lower.contains("leak1"));
-        assert!(!lower.contains("leak2"));
-        assert!(!lower.contains("leak3"));
+        for leak in ["leak1", "leak2", "leak3", "leak4", "leak5", "leak6"] {
+            assert!(!lower.contains(leak));
+        }
         assert!(text.contains("X-Bcc-Note: keep\r\n"));
         assert!(text.contains("Subject: Picnic\r\nX-Bcc-Note: keep\r\n\r\n"));
         assert!(prepared
             .bytes
-            .ends_with(b"\r\n\r\nBody line\r\nBcc: body-keep@example.com\r\n"));
+            .ends_with(b"\r\n\r\nBody line\r\nBcc: body-keep@example.com\r\nResent-Bcc: body-keep@example.com\r\n"));
 
         let lf = b"From: ada@example.com\nBcc: leak4@example.com\nSubject: Lf\n\nBody\n";
         let prepared = prepare_redirect(&account(), &message, lf).unwrap();

@@ -269,7 +269,7 @@ async fn empty_role_folder_with(
         .ok_or_else(|| {
             "Mailbox identity is unavailable; refresh mail and try again.".to_string()
         })?;
-    let protected = state.db.pending_move_uids(folder_id).unwrap_or_default();
+    let protected = state.db.pending_move_uids(folder_id)?;
     let result = mail::empty_folder(&account, &password, &name, Some(validity), &protected).await;
     drop(_guard);
     command_result(result)
@@ -321,6 +321,60 @@ mod lock_tests {
             imap: server.clone(),
             smtp: server,
         }
+    }
+
+    #[tokio::test]
+    async fn empty_role_folder_stops_when_pending_move_lookup_fails() {
+        // Failure modes: a database read error is treated as no protected
+        // messages, so Empty Trash starts remote deletion anyway.
+        let (port, cmd_log, server) = mail::test_tls::spawn_imap_server(|tag, verb, _| {
+            let tag = tag.to_string();
+            let verb = verb.to_string();
+            Box::pin(async move {
+                let reply = match verb.as_str() {
+                    "CAPABILITY" => {
+                        format!("* CAPABILITY IMAP4rev1 UIDPLUS\r\n{tag} OK done\r\n").into_bytes()
+                    }
+                    _ => format!("{tag} OK ok\r\n").into_bytes(),
+                };
+                Some(reply)
+            })
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::memory();
+        let settings = SettingsStore::load(dir.path().join("settings.json"), &db).unwrap();
+        let state = AppState::new(db.clone(), settings, dir.path().to_path_buf());
+        let account_id = uuid::Uuid::new_v4().to_string();
+        let _secret = crate::oauth::TestSecretGuard::install(&account_id, "pw");
+        let account = bridge_account(&account_id, port);
+        state.db.insert_account(&account).unwrap();
+        state
+            .db
+            .upsert_mailbox(
+                &account_id,
+                "Trash",
+                &MailboxRole::Trash,
+                Some(10),
+                Some(20),
+                Some(0),
+                1,
+            )
+            .unwrap();
+        state
+            .db
+            .conn()
+            .unwrap()
+            .execute_batch("DROP TABLE messages")
+            .unwrap();
+
+        let result = empty_role_folder_with(&state, &account_id, "trash", "No trash").await;
+        assert!(result.is_err());
+        assert!(cmd_log.lock().unwrap().is_empty());
+
+        mail::pool::forget(&account_id);
+        server.abort();
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 use super::{db_error, parse_provider, parse_tls, Database};
 use rusqlite::{params, OptionalExtension};
 
-use crate::models::{AccountRecord, AccountSummary, BodyFormat, ServerConfig};
+use crate::models::{AccountRecord, AccountSummary, BodyFormat, CachePolicy, ServerConfig};
 
 fn normalized_signature(signature: &str) -> Result<String, String> {
     let normalized = signature.replace("\r\n", "\n").replace('\r', "\n");
@@ -135,20 +135,45 @@ impl Database {
         .ok_or_else(|| "Account not found.".into())
     }
 
+    #[cfg(test)]
     pub fn insert_account(&self, account: &AccountRecord) -> Result<(), String> {
+        self.insert_account_inner(account, None)
+    }
+
+    pub fn insert_account_with_policy(
+        &self,
+        account: &AccountRecord,
+        cache_policy: &CachePolicy,
+    ) -> Result<(), String> {
+        if !cache_policy.is_valid() {
+            return Err("Choose a valid download setting.".into());
+        }
+        self.insert_account_inner(account, Some(cache_policy))
+    }
+
+    fn insert_account_inner(
+        &self,
+        account: &AccountRecord,
+        cache_policy: Option<&CachePolicy>,
+    ) -> Result<(), String> {
         let conn = self.conn()?;
         let aliases_json =
             serde_json::to_string(&account.summary.aliases).unwrap_or_else(|_| "[]".into());
         let provider_id = account.summary.provider_id.clone().or_else(|| {
             crate::providers::infer_provider_id(&account.summary.provider, &account.imap.host)
         });
+        let cache_mode = cache_policy.map(|policy| policy.mode.as_str());
+        let cache_days = cache_policy.map(|policy| policy.days);
+        let cache_max_bytes =
+            cache_policy.map(|policy| policy.max_bytes.min(i64::MAX as u64) as i64);
         conn.execute(
             "INSERT INTO accounts (
                 id, provider, email, display_name, sync_state,
                 imap_host, imap_port, imap_tls, imap_username,
                 smtp_host, smtp_port, smtp_tls, smtp_username,
-                aliases_json, auth_method, signature, signature_html, color, default_body_format, bridge_certificate, provider_id, sort_order
-             ) VALUES (?1, ?2, ?3, ?4, 'idle', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                aliases_json, auth_method, signature, signature_html, color, default_body_format, bridge_certificate, provider_id,
+                cache_mode, cache_days, cache_max_bytes, sort_order
+             ) VALUES (?1, ?2, ?3, ?4, 'idle', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
                 (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM accounts))",
             params![
                 account.summary.id,
@@ -171,6 +196,9 @@ impl Database {
                 account.summary.default_body_format.as_str(),
                 account.imap.trusted_certificate,
                 provider_id,
+                cache_mode,
+                cache_days,
+                cache_max_bytes,
             ],
         )
         .map_err(|error| {
@@ -531,4 +559,97 @@ fn is_duplicate_account_email(error: &rusqlite::Error) -> bool {
                 && (message.contains("accounts.email")
                     || message.contains("accounts_email_unique"))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{CachePolicy, ProviderKind, TlsMode};
+
+    fn account() -> AccountRecord {
+        let server = ServerConfig {
+            host: "imap.example.test".into(),
+            port: 993,
+            tls_mode: TlsMode::Tls,
+            username: "sam@example.test".into(),
+            trusted_certificate: None,
+        };
+        AccountRecord {
+            summary: AccountSummary {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                provider: ProviderKind::Manual,
+                provider_id: None,
+                app_password_policy: None,
+                app_password_url: None,
+                password_format: None,
+                email: "sam@example.test".into(),
+                display_name: "Sam".into(),
+                sync_state: "idle".into(),
+                error: None,
+                aliases: Vec::new(),
+                auth_method: "password".into(),
+                signature: String::new(),
+                signature_html: String::new(),
+                reply_to: String::new(),
+                color: None,
+                default_body_format: BodyFormat::Html,
+                notify_new_mail: true,
+            },
+            imap: server.clone(),
+            smtp: ServerConfig {
+                host: "smtp.example.test".into(),
+                port: 465,
+                ..server
+            },
+        }
+    }
+
+    #[test]
+    fn account_insert_persists_the_chosen_download_policy_atomically() {
+        // Failure modes: setup reports success but uses the permissive global
+        // default, loses the selected days, or leaves nullable policy fields.
+        let db = Database::memory();
+        let account = account();
+        let permissive_default = CachePolicy {
+            mode: "full".into(),
+            days: 0,
+            max_bytes: 0,
+        };
+        let chosen = CachePolicy {
+            mode: "recent".into(),
+            days: 30,
+            max_bytes: 0,
+        };
+
+        db.insert_account_with_policy(&account, &chosen).unwrap();
+
+        assert_eq!(
+            db.account_cache_policy(&account.summary.id, &permissive_default)
+                .unwrap()
+                .mode,
+            "recent"
+        );
+        assert_eq!(
+            db.account_cache_policy(&account.summary.id, &permissive_default)
+                .unwrap()
+                .days,
+            30
+        );
+    }
+
+    #[test]
+    fn invalid_download_policy_does_not_insert_an_account() {
+        // Failure mode: a malformed policy creates an account that silently
+        // inherits the global download setting.
+        let db = Database::memory();
+        let account = account();
+        let invalid = CachePolicy {
+            mode: "recent".into(),
+            days: 0,
+            max_bytes: 0,
+        };
+
+        assert!(db.insert_account_with_policy(&account, &invalid).is_err());
+        assert!(db.list_accounts().unwrap().is_empty());
+    }
 }

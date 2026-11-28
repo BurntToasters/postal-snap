@@ -18,6 +18,12 @@ export interface MboxJob {
 interface MboxResult {
   operationId?: string | null;
   skipped: number;
+  exported?: number;
+  committed?: boolean;
+  confirmed?: number;
+  uncertain?: number;
+  cancelled?: boolean;
+  partialFailure?: boolean;
 }
 
 let job: MboxJob | null = null;
@@ -87,6 +93,27 @@ async function runMboxJob<T extends MboxResult>(
     setJob(null);
     // A dismissed save or open dialog returns no operation: nothing ran.
     if (!result.operationId) return;
+    if (result.committed === false) {
+      notify(
+        "error",
+        strings.mail.mboxExportIncomplete(result.exported ?? 0, result.skipped),
+      );
+      return;
+    }
+    if (result.cancelled || result.partialFailure) {
+      notify(
+        result.partialFailure ? "error" : "info",
+        strings.mail.mboxImportInterrupted(
+          result.confirmed ?? 0,
+          result.skipped,
+          result.uncertain ?? 0,
+          result.cancelled === true,
+        ),
+      );
+      if ((result.confirmed ?? 0) > 0 || (result.uncertain ?? 0) > 0)
+        void onFinished?.().catch(() => undefined);
+      return;
+    }
     const skipped =
       result.skipped > 0
         ? ` ${strings.mail.mboxSkippedCount(result.skipped)}`
@@ -119,7 +146,7 @@ export function startMboxImport(
   void runMboxJob(
     "import",
     () => api.importMbox(accountId, mailboxId),
-    (result) => strings.mail.mboxImportedCount(result.imported),
+    (result) => strings.mail.mboxImportedCount(result.confirmed),
     onImported,
   );
 }

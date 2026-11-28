@@ -48,11 +48,8 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
     }
 
     pub async fn encode(&mut self, msg: Request) -> Result<(), io::Error> {
-        log::trace!(
-            "encode: input: {:?}, {:?}",
-            msg.0,
-            std::str::from_utf8(&msg.1)
-        );
+        // Commands can include LOGIN credentials and mailbox data.
+        log::trace!("encode: IMAP command sent");
 
         if let Some(tag) = msg.0 {
             self.inner.write_all(tag.as_bytes()).await?;
@@ -103,12 +100,12 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
 
         let res = ResponseData::try_new_or_recover(block, |buf| {
             let buf = &buf[..self.buffer.used()];
-            log::trace!("decode: input: {:?}", std::str::from_utf8(buf));
+            log::trace!("decode: IMAP response received");
             match imap_proto::parser::parse_response(buf) {
                 Ok((remaining, response)) => {
                     // TODO: figure out if we can use a minimum required size for a response.
                     self.decode_needs = 0;
-                    self.buffer.reset_with_data(remaining);
+                    self.buffer.reset_with_data(remaining).map_err(Some)?;
                     Ok(response)
                 }
                 Err(nom::Err::Incomplete(Needed::Size(min))) => {
@@ -121,13 +118,9 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
                     self.decode_needs = 0;
                     Err(None)
                 }
-                Err(other) => {
+                Err(_) => {
                     self.decode_needs = 0;
-                    Err(Some(io::Error::other(format!(
-                        "{:?} during parsing of {:?}",
-                        other,
-                        String::from_utf8_lossy(buf)
-                    ))))
+                    Err(Some(io::Error::other("invalid IMAP response")))
                 }
             }
         });
@@ -153,7 +146,14 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
         }
         loop {
             this.buffer.ensure_capacity(this.decode_needs)?;
-            let buf = this.buffer.free_as_mut_slice();
+            let needed = this.decode_needs.saturating_sub(this.buffer.used());
+            let free = this.buffer.free_as_mut_slice();
+            let read_len = if needed > 0 {
+                free.len().min(needed)
+            } else {
+                free.len().min(Buffer::BLOCK_SIZE)
+            };
+            let buf = &mut free[..read_len];
 
             // The buffer should have at least one byte free
             // before we try reading into it
@@ -200,7 +200,9 @@ struct Buffer {
 
 impl Buffer {
     const BLOCK_SIZE: usize = 1024 * 4;
-    const MAX_CAPACITY: usize = 512 * 1024 * 1024; // 512 MiB
+    /// 50 MiB message limit plus 1 MiB for IMAP framing and response data.
+    const MAX_CAPACITY: usize = 51 * 1024 * 1024;
+    const MAX_RESPONSE_BYTES: usize = Self::MAX_CAPACITY - Self::BLOCK_SIZE;
 
     fn new() -> Self {
         Self {
@@ -238,6 +240,9 @@ impl Buffer {
 
     /// Ensure the buffer has free capacity, optionally ensuring minimum buffer size.
     fn ensure_capacity(&mut self, required: usize) -> io::Result<()> {
+        if required > Self::MAX_RESPONSE_BYTES {
+            return Err(io::Error::other("incoming IMAP response too large"));
+        }
         let free_bytes: usize = self.block.len() - self.offset;
         let extra_bytes_needed: usize = required.saturating_sub(self.block.len());
         if free_bytes == 0 || extra_bytes_needed > 0 {
@@ -263,10 +268,16 @@ impl Buffer {
     /// [`BLOCK_SIZE`]: Self::BLOCK_SIZE
     /// [`MAX_CAPACITY`]: Self::MAX_CAPACITY
     fn grow(&mut self, num_bytes: usize) -> io::Result<()> {
-        let min_size = self.block.len() + num_bytes;
+        let min_size = self
+            .block
+            .len()
+            .checked_add(num_bytes)
+            .ok_or_else(|| io::Error::other("incoming IMAP response too large"))?;
         let new_size = match min_size % Self::BLOCK_SIZE {
             0 => min_size,
-            n => min_size + (Self::BLOCK_SIZE - n),
+            n => min_size
+                .checked_add(Self::BLOCK_SIZE - n)
+                .ok_or_else(|| io::Error::other("incoming IMAP response too large"))?,
         };
         if new_size > Self::MAX_CAPACITY {
             Err(io::Error::other("incoming data too large"))
@@ -298,16 +309,32 @@ impl Buffer {
     /// end of the buffer so that the next reading operation won't need to realloc right
     /// away.  This could be wasteful if the next action on the buffer is another decode
     /// rather than a read, but we don't know.
-    fn reset_with_data(&mut self, data: &[u8]) {
-        let min_size = data.len();
-        let new_size = match min_size % Self::BLOCK_SIZE {
-            0 => min_size + Self::BLOCK_SIZE,
-            n => min_size + (Self::BLOCK_SIZE - n),
+    fn reset_with_data(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.len() > Self::MAX_RESPONSE_BYTES {
+            return Err(io::Error::other("incoming IMAP response too large"));
+        }
+        let min_size = data
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("incoming IMAP response too large"))?;
+        let new_size = if min_size <= Self::BLOCK_SIZE {
+            Self::BLOCK_SIZE
+        } else {
+            match min_size % Self::BLOCK_SIZE {
+                0 => min_size,
+                n => min_size
+                    .checked_add(Self::BLOCK_SIZE - n)
+                    .ok_or_else(|| io::Error::other("incoming IMAP response too large"))?,
+            }
         };
+        if new_size > Self::MAX_CAPACITY {
+            return Err(io::Error::other("incoming IMAP response too large"));
+        }
         self.block = BytesMut::zeroed(new_size);
         self.block[..data.len()].copy_from_slice(data);
 
         self.offset = data.len();
+        Ok(())
     }
 
     /// Return the block which backs this buffer.
@@ -561,6 +588,14 @@ mod tests {
         assert_eq!(buf.block.len(), 3 * Buffer::BLOCK_SIZE);
     }
 
+    #[test]
+    fn test_buffer_rejects_an_incomplete_response_beyond_wire_limit() {
+        let mut buf = Buffer::new();
+        assert!(buf.ensure_capacity(Buffer::MAX_RESPONSE_BYTES + 1).is_err());
+        assert!(buf.grow(Buffer::MAX_CAPACITY).is_err());
+        assert!(buf.block.len() <= Buffer::MAX_CAPACITY);
+    }
+
     /// Regression test for a bug in ensure_capacity() caused
     /// by a bug in byte-pool crate 0.2.2 dependency.
     ///
@@ -616,14 +651,14 @@ mod tests {
         let mut buf = Buffer::new();
         let block_size = buf.block.len();
         assert_eq!(block_size, Buffer::BLOCK_SIZE);
-        buf.reset_with_data(&data);
+        buf.reset_with_data(&data).unwrap();
         assert_ne!(buf.block.len(), block_size);
         assert_eq!(buf.block.len(), 3 * Buffer::BLOCK_SIZE);
         assert!(!buf.free_as_mut_slice().is_empty());
 
         let data: [u8; 0] = [];
         let mut buf = Buffer::new();
-        buf.reset_with_data(&data);
+        buf.reset_with_data(&data).unwrap();
         assert_eq!(buf.block.len(), Buffer::BLOCK_SIZE);
     }
 

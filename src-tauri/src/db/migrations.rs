@@ -50,6 +50,7 @@ const MIGRATIONS: &[(u32, Migration)] = &[
     (45, step_v45),
     (46, step_v46),
     (47, step_v47),
+    (48, step_v48),
 ];
 
 pub(super) fn migrate_schema(connection: &mut Connection) -> Result<(), String> {
@@ -1206,6 +1207,17 @@ fn step_v47(transaction: &rusqlite::Transaction<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// Schema v48: erase retired FTS5 terms and rebuild existing index segments.
+fn step_v48(transaction: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    transaction
+        .execute_batch(
+            "INSERT INTO message_fts(message_fts,rank) VALUES('secure-delete',1);
+             INSERT INTO message_fts(message_fts) VALUES('rebuild');",
+        )
+        .map_err(db_error)?;
+    Ok(())
+}
+
 fn step_v44(transaction: &rusqlite::Transaction<'_>) -> Result<(), String> {
     ensure_column(
         transaction,
@@ -1748,7 +1760,7 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 47);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 48);
 
         let rows: Vec<(String, String, String, String)> = conn
             .prepare("SELECT id,match_mode,conditions_json,actions_json FROM filter_rules ORDER BY position")
@@ -1798,6 +1810,9 @@ mod tests {
                    mailbox_id INTEGER,
                    uid INTEGER,
                    notification_state INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE VIRTUAL TABLE message_fts USING fts5(
+                   subject, sender, recipients, body, tokenize='unicode61'
                  );
                  CREATE TABLE offline_ops(
                    id INTEGER PRIMARY KEY,

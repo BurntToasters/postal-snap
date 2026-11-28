@@ -27,6 +27,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::models::{AccountRecord, ProviderKind, TlsMode};
 
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_OAUTH_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 const SIGN_IN_WAIT: Duration = Duration::from_secs(180);
 const CALLBACK_READ: Duration = Duration::from_secs(5);
 
@@ -252,12 +253,16 @@ pub async fn exchange_code(
         return Err("Sign-in was not completed.".to_string());
     }
     let body = Zeroizing::new(
-        response
-            .text()
-            .await
-            .map_err(|_| "The sign-in service returned an unreadable reply.".to_string())?,
+        crate::mail::body_limit::read_response_body_limited(
+            response,
+            MAX_OAUTH_TOKEN_RESPONSE_BYTES,
+            "sign-in service",
+            "The sign-in service returned an unreadable reply.",
+        )
+        .await
+        .map_err(|_| "The sign-in service returned an unreadable reply.".to_string())?,
     );
-    serde_json::from_str::<TokenResponse>(&body)
+    serde_json::from_slice::<TokenResponse>(&body)
         .map_err(|_| "The sign-in service returned an unreadable reply.".to_string())
 }
 
@@ -286,12 +291,16 @@ pub async fn refresh_access_token(
         return Err("The saved sign-in expired. Sign in again.".to_string());
     }
     let body = Zeroizing::new(
-        response
-            .text()
-            .await
-            .map_err(|_| "The sign-in service returned an unreadable reply.".to_string())?,
+        crate::mail::body_limit::read_response_body_limited(
+            response,
+            MAX_OAUTH_TOKEN_RESPONSE_BYTES,
+            "sign-in service",
+            "The sign-in service returned an unreadable reply.",
+        )
+        .await
+        .map_err(|_| "The sign-in service returned an unreadable reply.".to_string())?,
     );
-    serde_json::from_str::<TokenResponse>(&body)
+    serde_json::from_slice::<TokenResponse>(&body)
         .map_err(|_| "The sign-in service returned an unreadable reply.".to_string())
 }
 
@@ -475,21 +484,49 @@ fn expiry_unix(expires_in: Option<u64>) -> Option<u64> {
         .map(|now| now.as_secs().saturating_add(seconds))
 }
 
-/// Email and display name from an ID token we just received over TLS.
-///
-/// Claim order: `email` first, then `preferred_username`, then `upn`. The
-/// fallbacks only apply when a provider omits `email`.
-pub fn identity_from_id_token(id_token: &str) -> Result<(String, String), String> {
-    let payload = id_token
-        .split('.')
-        .nth(1)
-        .ok_or("The sign-in service did not share an email address.")?;
+/// Email and display name from an ID token received over the provider's TLS endpoint.
+/// Claim order: `email` first, then `preferred_username`, then `upn`.
+pub fn identity_from_id_token(
+    id_token: &str,
+    provider: OAuthProvider,
+    client_id: &str,
+) -> Result<(String, String), String> {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|_| "The sign-in service returned invalid identity claims.".to_string())?
+        .as_secs();
+    identity_from_id_token_at(id_token, provider, client_id, now)
+}
+
+fn identity_from_id_token_at(
+    id_token: &str,
+    provider: OAuthProvider,
+    client_id: &str,
+    now: u64,
+) -> Result<(String, String), String> {
+    if id_token.len() > 16 * 1024 {
+        return Err("The sign-in service returned an invalid identity token.".into());
+    }
+    let mut parts = id_token.split('.');
+    let header = parts
+        .next()
+        .ok_or("The sign-in service returned an invalid identity token.")?;
+    let payload = parts
+        .next()
+        .ok_or("The sign-in service returned an invalid identity token.")?;
+    let signature = parts
+        .next()
+        .ok_or("The sign-in service returned an invalid identity token.")?;
+    if header.is_empty() || signature.is_empty() || parts.next().is_some() {
+        return Err("The sign-in service returned an invalid identity token.".into());
+    }
     if payload.len() > 8192 {
         return Err("The sign-in service did not share an email address.".into());
     }
     let bytes = decode_jwt_segment(payload)?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|_| "The sign-in service did not share an email address.".to_string())?;
+    validate_id_token_claims(&value, provider, client_id, now)?;
     let email = ["email", "preferred_username", "upn"]
         .into_iter()
         .find_map(|key| {
@@ -514,6 +551,96 @@ pub fn identity_from_id_token(id_token: &str) -> Result<(String, String), String
         name.to_string()
     };
     Ok((email, name))
+}
+
+fn validate_id_token_claims(
+    claims: &serde_json::Value,
+    provider: OAuthProvider,
+    client_id: &str,
+    now: u64,
+) -> Result<(), String> {
+    const CLOCK_SKEW_SECONDS: u64 = 60;
+    let invalid = || "The sign-in service returned invalid identity claims.".to_string();
+    let issuer = claims
+        .get("iss")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(invalid)?;
+    let issuer_valid = match provider {
+        OAuthProvider::Gmail => {
+            issuer == "https://accounts.google.com" || issuer == "accounts.google.com"
+        }
+        OAuthProvider::Outlook => {
+            let tenant = claims
+                .get("tid")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(invalid)?;
+            let tenant = uuid::Uuid::parse_str(tenant).map_err(|_| invalid())?;
+            let expected = format!(
+                "https://login.microsoftonline.com/{}/v2.0",
+                tenant.hyphenated()
+            );
+            issuer.eq_ignore_ascii_case(&expected)
+        }
+    };
+    if !issuer_valid {
+        return Err(invalid());
+    }
+
+    let audiences = match claims.get("aud") {
+        Some(serde_json::Value::String(value)) => vec![value.as_str()],
+        Some(serde_json::Value::Array(values)) => values
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(invalid)?,
+        _ => return Err(invalid()),
+    };
+    if audiences.is_empty() || !audiences.contains(&client_id) {
+        return Err(invalid());
+    }
+    let authorized_party = match claims.get("azp") {
+        Some(serde_json::Value::String(value)) => Some(value.as_str()),
+        Some(_) => return Err(invalid()),
+        None => None,
+    };
+    if authorized_party.is_some_and(|value| value != client_id)
+        || (audiences.len() > 1 && authorized_party != Some(client_id))
+    {
+        return Err(invalid());
+    }
+
+    let issued_at = claims
+        .get("iat")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(invalid)?;
+    let expires_at = claims
+        .get("exp")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(invalid)?;
+    if issued_at > now.saturating_add(CLOCK_SKEW_SECONDS)
+        || expires_at <= issued_at
+        || expires_at.saturating_add(CLOCK_SKEW_SECONDS) <= now
+    {
+        return Err(invalid());
+    }
+    let not_before = match claims.get("nbf") {
+        Some(value) => Some(value.as_u64().ok_or_else(invalid)?),
+        None => None,
+    };
+    if not_before.is_some_and(|value| value > now.saturating_add(CLOCK_SKEW_SECONDS)) {
+        return Err(invalid());
+    }
+    let subject = claims
+        .get("sub")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 255 && !value.chars().any(char::is_control)
+        });
+    if subject.is_none() {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn decode_jwt_segment(segment: &str) -> Result<Vec<u8>, String> {
@@ -591,7 +718,7 @@ pub async fn finish_sign_in(pending: PendingSignIn) -> Result<SignedInAccount, S
             .take()
             .ok_or_else(|| "The sign-in service did not share an email address.".to_string())?,
     );
-    let (email, display_name) = identity_from_id_token(&id_token)?;
+    let (email, display_name) = identity_from_id_token(&id_token, provider, &client_id)?;
     let (tokens, access_token) = tokens_from_response(provider, response)?;
     Ok(SignedInAccount {
         email,
@@ -962,14 +1089,56 @@ mod tests {
         assert!(allow_xoauth2_server("smtp.gmail.com", 587, true).is_err());
     }
 
-    #[test]
-    fn id_token_email_and_name() {
+    const TEST_NOW: u64 = 1_800_000_000;
+
+    fn valid_identity_claims(provider: OAuthProvider, client_id: &str) -> serde_json::Value {
+        let mut claims = serde_json::json!({
+            "aud": client_id,
+            "exp": TEST_NOW + 3600,
+            "iat": TEST_NOW,
+            "sub": "provider-subject",
+            "email": "Sam@gmail.com",
+            "name": "Sam",
+        });
+        match provider {
+            OAuthProvider::Gmail => {
+                claims["iss"] = serde_json::json!("https://accounts.google.com");
+            }
+            OAuthProvider::Outlook => {
+                let tenant = "9188040d-6c67-4c5b-b112-36a304b66dad";
+                claims["tid"] = serde_json::json!(tenant);
+                claims["iss"] =
+                    serde_json::json!(format!("https://login.microsoftonline.com/{tenant}/v2.0"));
+            }
+        }
+        claims
+    }
+
+    fn test_id_token(claims: &serde_json::Value) -> String {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"RS256","typ":"JWT"}"#);
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"email":"Sam@gmail.com","name":"Sam"}"#);
-        let token = format!("aaa.{payload}.sig");
-        let (email, name) = identity_from_id_token(&token).unwrap();
+            .encode(serde_json::to_vec(claims).unwrap());
+        format!("{header}.{payload}.signature")
+    }
+
+    #[test]
+    fn id_token_email_and_name_require_provider_client_and_live_claims() {
+        let claims = valid_identity_claims(OAuthProvider::Gmail, "client-1");
+        let token = test_id_token(&claims);
+        let (email, name) =
+            identity_from_id_token_at(&token, OAuthProvider::Gmail, "client-1", TEST_NOW).unwrap();
         assert_eq!(email, "sam@gmail.com");
         assert_eq!(name, "Sam");
+
+        let mut outlook = valid_identity_claims(OAuthProvider::Outlook, "client-2");
+        outlook["aud"] = serde_json::json!(["resource-client", "client-2"]);
+        outlook["azp"] = serde_json::json!("client-2");
+        let token = test_id_token(&outlook);
+        assert!(
+            identity_from_id_token_at(&token, OAuthProvider::Outlook, "client-2", TEST_NOW,)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1085,16 +1254,84 @@ mod tests {
 
     #[test]
     fn email_claim_wins_over_preferred_username() {
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"email":"sam@gmail.com","preferred_username":"other@example.com"}"#);
-        let token = format!("aaa.{payload}.sig");
-        let (email, _) = identity_from_id_token(&token).unwrap();
+        let mut claims = valid_identity_claims(OAuthProvider::Gmail, "client-1");
+        claims["preferred_username"] = serde_json::json!("other@example.com");
+        let token = test_id_token(&claims);
+        let (email, _) =
+            identity_from_id_token_at(&token, OAuthProvider::Gmail, "client-1", TEST_NOW).unwrap();
         assert_eq!(email, "sam@gmail.com");
-        let fallback = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"preferred_username":"Sam@Contoso.com"}"#);
-        let token = format!("aaa.{fallback}.sig");
-        let (email, _) = identity_from_id_token(&token).unwrap();
+        let mut fallback = valid_identity_claims(OAuthProvider::Gmail, "client-1");
+        fallback.as_object_mut().unwrap().remove("email");
+        fallback["preferred_username"] = serde_json::json!("Sam@Contoso.com");
+        let token = test_id_token(&fallback);
+        let (email, _) =
+            identity_from_id_token_at(&token, OAuthProvider::Gmail, "client-1", TEST_NOW).unwrap();
         assert_eq!(email, "sam@contoso.com");
+    }
+
+    #[test]
+    fn id_token_rejects_mismatched_or_unusable_claims() {
+        // Failure modes:
+        // 1. A token from the other provider is accepted.
+        // 2. An untrusted issuer or audience is accepted.
+        // 3. A multi-audience token lacks a matching authorized party.
+        // 4. Missing or expired exp, future nbf, or future iat is accepted.
+        // 5. Missing subject is accepted.
+        // 6. Outlook tenant and issuer claims disagree.
+        // 7. A malformed JWT is parsed as an identity.
+        let reject = |claims: serde_json::Value| {
+            identity_from_id_token_at(
+                &test_id_token(&claims),
+                OAuthProvider::Gmail,
+                "client-1",
+                TEST_NOW,
+            )
+            .is_err()
+        };
+        let mut claims = valid_identity_claims(OAuthProvider::Gmail, "client-1");
+        claims["iss"] = serde_json::json!("https://login.microsoftonline.com/tenant/v2.0");
+        assert!(reject(claims));
+        let mut claims = valid_identity_claims(OAuthProvider::Gmail, "client-1");
+        claims["aud"] = serde_json::json!("another-client");
+        assert!(reject(claims));
+        let mut claims = valid_identity_claims(OAuthProvider::Gmail, "client-1");
+        claims["aud"] = serde_json::json!(["client-1", "another-client"]);
+        assert!(reject(claims));
+        let mut claims = valid_identity_claims(OAuthProvider::Gmail, "client-1");
+        claims["aud"] = serde_json::json!(["client-1", "another-client"]);
+        claims["azp"] = serde_json::json!("another-client");
+        assert!(reject(claims));
+        let mut claims = valid_identity_claims(OAuthProvider::Gmail, "client-1");
+        claims.as_object_mut().unwrap().remove("exp");
+        assert!(reject(claims));
+        let mut claims = valid_identity_claims(OAuthProvider::Gmail, "client-1");
+        claims["exp"] = serde_json::json!(TEST_NOW - 1);
+        assert!(reject(claims));
+        let mut claims = valid_identity_claims(OAuthProvider::Gmail, "client-1");
+        claims["nbf"] = serde_json::json!(TEST_NOW + 61);
+        assert!(reject(claims));
+        let mut claims = valid_identity_claims(OAuthProvider::Gmail, "client-1");
+        claims["iat"] = serde_json::json!(TEST_NOW + 61);
+        assert!(reject(claims));
+        let mut claims = valid_identity_claims(OAuthProvider::Gmail, "client-1");
+        claims.as_object_mut().unwrap().remove("sub");
+        assert!(reject(claims));
+        assert!(
+            identity_from_id_token_at("not-a-jwt", OAuthProvider::Gmail, "client-1", TEST_NOW,)
+                .is_err()
+        );
+
+        let mut outlook = valid_identity_claims(OAuthProvider::Outlook, "client-1");
+        outlook["iss"] = serde_json::json!(
+            "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0"
+        );
+        assert!(identity_from_id_token_at(
+            &test_id_token(&outlook),
+            OAuthProvider::Outlook,
+            "client-1",
+            TEST_NOW,
+        )
+        .is_err());
     }
 
     #[test]

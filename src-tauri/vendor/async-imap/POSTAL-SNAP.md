@@ -1,7 +1,8 @@
 # Postal Snap patch: async-imap 0.11.3
 
 This is the crates.io `async-imap` 0.11.3 source with local response handling
-changes in `src/parse.rs` and requested-field forwarding in `src/client.rs`.
+changes in `src/parse.rs`, requested-field forwarding in `src/client.rs`, and
+bounded, payload-free wire handling in `src/imap_stream.rs`.
 
 The pre-existing `parse_fetches` and `parse_expunge` patch checks the tagged
 completion status. Upstream stopped reading at the tagged completion without
@@ -42,6 +43,10 @@ its `#[allow(unsafe_code)]` covers only that macro.
 IMAP `INTERNALDATE` now uses the maintained `time` crate and returns
 `time::OffsetDateTime`. The parser accepts the RFC 3501 space-padded and
 zero-padded single-digit day forms while retaining the server's UTC offset.
+
+The receive buffer rejects preallocation above 50 MiB plus 1 MiB of framing
+allowance and reads in 4 KiB slices to bound read-ahead. Trace logs omit command
+and response payloads because LOGIN commands contain credentials.
 
 Keep the local changes limited to these confirmed response-handling issues.
 Remove each patch when an upstream release provides equivalent behavior, then

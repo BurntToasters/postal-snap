@@ -1,3 +1,8 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{LazyLock, Mutex},
+};
+
 use futures_util::TryStreamExt;
 use mail_parser::{MessageParser, MimeHeaders};
 
@@ -20,6 +25,124 @@ use crate::{
 /// RFC822.SIZE only filters which UIDs are requested; the delivered length and
 /// this cumulative budget bound what is retained.
 const DRAFT_BATCH_TOTAL_BYTES: usize = MAX_MESSAGE_BYTES;
+const MAX_DRAFT_FETCH_ROWS_PER_PASS: usize = 100;
+const MAX_DRAFT_FETCH_GROUP_ROWS: usize = 100;
+const MAX_DRAFT_FETCH_CURSORS: usize = 64;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct DraftCursorKey {
+    account_id: String,
+    mailbox: String,
+    uid_validity: u32,
+}
+
+impl DraftCursorKey {
+    fn new(account_id: &str, mailbox: &str, uid_validity: u32) -> Self {
+        Self {
+            account_id: account_id.to_string(),
+            mailbox: mailbox.to_string(),
+            uid_validity,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DraftFetchCursors {
+    after_uid: HashMap<DraftCursorKey, u32>,
+}
+
+impl DraftFetchCursors {
+    fn last_uid(&mut self, key: &DraftCursorKey) -> Option<u32> {
+        self.remove_old_generations(key);
+        self.after_uid.get(key).copied()
+    }
+
+    fn advance(&mut self, key: &DraftCursorKey, uid: u32) {
+        self.remove_old_generations(key);
+        if !self.after_uid.contains_key(key) && self.after_uid.len() >= MAX_DRAFT_FETCH_CURSORS {
+            if let Some(oldest) = self.after_uid.keys().next().cloned() {
+                self.after_uid.remove(&oldest);
+            }
+        }
+        self.after_uid.insert(key.clone(), uid);
+    }
+
+    fn remove(&mut self, key: &DraftCursorKey) {
+        self.after_uid.remove(key);
+    }
+
+    fn remove_mailbox(&mut self, account_id: &str, mailbox: &str) {
+        self.after_uid
+            .retain(|key, _| key.account_id != account_id || key.mailbox != mailbox);
+    }
+
+    fn remove_old_generations(&mut self, current: &DraftCursorKey) {
+        self.after_uid.retain(|key, _| {
+            key.account_id != current.account_id
+                || key.mailbox != current.mailbox
+                || key.uid_validity == current.uid_validity
+        });
+    }
+
+    fn remove_account(&mut self, account_id: &str) {
+        self.after_uid.retain(|key, _| key.account_id != account_id);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.after_uid.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &DraftCursorKey) -> bool {
+        self.after_uid.contains_key(key)
+    }
+}
+
+static DRAFT_FETCH_CURSORS: LazyLock<Mutex<DraftFetchCursors>> =
+    LazyLock::new(|| Mutex::new(DraftFetchCursors::default()));
+
+pub fn forget_account_cursors(account_id: &str) {
+    DRAFT_FETCH_CURSORS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove_account(account_id);
+}
+
+fn known_draft_uids_for_validity(
+    known_uids: &HashSet<u32>,
+    known_uid_validity: Option<u32>,
+    selected_uid_validity: u32,
+) -> HashSet<u32> {
+    if known_uid_validity == Some(selected_uid_validity) {
+        known_uids.clone()
+    } else {
+        HashSet::new()
+    }
+}
+
+fn next_draft_fetch_uids(
+    server_uids: &[u32],
+    known_uids: &HashSet<u32>,
+    after_uid: Option<u32>,
+    limit: usize,
+) -> Vec<u32> {
+    let unknown = server_uids
+        .iter()
+        .copied()
+        .filter(|uid| !known_uids.contains(uid))
+        .collect::<Vec<_>>();
+    if unknown.is_empty() {
+        return Vec::new();
+    }
+    let start = after_uid.map_or(0, |after| unknown.partition_point(|uid| *uid <= after));
+    unknown[start..]
+        .iter()
+        .chain(unknown[..start].iter())
+        .take(limit.min(unknown.len()))
+        .copied()
+        .collect()
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_remote_draft(
@@ -158,11 +281,22 @@ pub async fn delete_remote_draft(
     Ok(())
 }
 
+#[cfg(test)]
 pub async fn fetch_remote_drafts(
     account: &AccountRecord,
     password: &str,
     mailbox: &str,
-    known_uids: &std::collections::HashSet<u32>,
+    known_uids: &HashSet<u32>,
+) -> Result<RemoteDraftSnapshot, String> {
+    fetch_remote_drafts_for_validity(account, password, mailbox, known_uids, None).await
+}
+
+pub async fn fetch_remote_drafts_for_validity(
+    account: &AccountRecord,
+    password: &str,
+    mailbox: &str,
+    known_uids: &HashSet<u32>,
+    known_uid_validity: Option<u32>,
 ) -> Result<RemoteDraftSnapshot, String> {
     let mut session = super::pool::checkout(account, password).await?;
     let wire_mailbox = session.mailbox_name(mailbox);
@@ -170,9 +304,18 @@ pub async fn fetch_remote_drafts(
         .await
         .map_err(|_| "Draft download timed out.".to_string())?
         .map_err(|error| redact_error(&error, "Draft download"))?;
-    let selected_uid_validity = selected.uid_validity.ok_or_else(|| {
-        "The Drafts folder identity is unavailable; server drafts were not imported.".to_string()
-    })?;
+    let Some(selected_uid_validity) = selected.uid_validity else {
+        DRAFT_FETCH_CURSORS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove_mailbox(&account.summary.id, mailbox);
+        return Err(
+            "The Drafts folder identity is unavailable; server drafts were not imported."
+                .to_string(),
+        );
+    };
+    let known_uids =
+        known_draft_uids_for_validity(known_uids, known_uid_validity, selected_uid_validity);
     let mut uids = tokio::time::timeout(IMAP_COMMAND_TIMEOUT, session.uid_search("ALL"))
         .await
         .map_err(|_| "Draft download timed out.".to_string())?
@@ -180,37 +323,78 @@ pub async fn fetch_remote_drafts(
         .into_iter()
         .collect::<Vec<_>>();
     uids.sort_unstable();
-    let unknown = uids
-        .iter()
-        .copied()
-        .filter(|uid| !known_uids.contains(uid))
-        .collect::<Vec<_>>();
+    let cursor_key = DraftCursorKey::new(&account.summary.id, mailbox, selected_uid_validity);
+    let after_uid = DRAFT_FETCH_CURSORS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .last_uid(&cursor_key);
+    let unknown =
+        next_draft_fetch_uids(&uids, &known_uids, after_uid, MAX_DRAFT_FETCH_ROWS_PER_PASS);
+    if unknown.is_empty() {
+        DRAFT_FETCH_CURSORS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&cursor_key);
+    }
     let mut drafts = Vec::new();
     let mut budget = BodyBudget::default();
-    for chunk in unknown.chunks(100) {
+    let mut size_rows_left = MAX_DRAFT_FETCH_ROWS_PER_PASS;
+    let mut size_uids_left = MAX_DRAFT_FETCH_ROWS_PER_PASS;
+    for chunk in unknown.chunks(MAX_DRAFT_FETCH_GROUP_ROWS) {
+        let remaining = budget.remaining(DRAFT_BATCH_TOTAL_BYTES);
+        if remaining == 0 || size_rows_left == 0 || size_uids_left == 0 {
+            break;
+        }
+        let requested = chunk.len().min(size_uids_left);
+        let chunk = &chunk[..requested];
+        size_uids_left -= requested;
         let set = chunk
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let sizes = tokio::time::timeout(IMAP_COMMAND_TIMEOUT, async {
-            session
-                .uid_fetch(&set, "(UID RFC822.SIZE)")
-                .await
-                .map_err(|error| redact_error(&error, "Draft download"))?
-                .try_collect::<Vec<_>>()
-                .await
-                .map_err(|error| redact_error(&error, "Draft download"))
-        })
+        let mut size_rows = tokio::time::timeout(
+            IMAP_COMMAND_TIMEOUT,
+            session.uid_fetch(&set, "(UID RFC822.SIZE)"),
+        )
         .await
-        .map_err(|_| "Draft download timed out.".to_string())??;
-        let safe = sizes
-            .into_iter()
-            .filter_map(|item| {
-                (item.size.unwrap_or_default() as usize <= MAX_MESSAGE_BYTES).then_some(item.uid)
-            })
-            .flatten()
-            .collect::<Vec<_>>();
+        .map_err(|_| "Draft download timed out.".to_string())?
+        .map_err(|error| redact_error(&error, "Draft download"))?;
+        let mut sizes = Vec::with_capacity(chunk.len());
+        loop {
+            let row = tokio::time::timeout(IMAP_COMMAND_TIMEOUT, size_rows.try_next())
+                .await
+                .map_err(|_| "Draft download timed out.".to_string())?
+                .map_err(|error| redact_error(&error, "Draft download"))?;
+            let Some(row) = row else {
+                break;
+            };
+            if sizes.len() >= chunk.len() {
+                drop(size_rows);
+                session.discard();
+                return Err("Draft download returned too many messages.".into());
+            }
+            let Some(uid) = row.uid else {
+                drop(size_rows);
+                session.discard();
+                return Err("Draft download returned an invalid message list.".into());
+            };
+            if !chunk.contains(&uid) {
+                drop(size_rows);
+                session.discard();
+                return Err("Draft download returned an invalid message list.".into());
+            }
+            sizes.push((uid, row.size.and_then(|size| usize::try_from(size).ok())));
+            size_rows_left -= 1;
+        }
+        drop(size_rows);
+        if let Some(last_uid) = chunk.last() {
+            DRAFT_FETCH_CURSORS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .advance(&cursor_key, *last_uid);
+        }
+        let safe = fit_draft_fetches(&sizes, remaining);
         if safe.is_empty() {
             continue;
         }
@@ -227,6 +411,8 @@ pub async fn fetch_remote_drafts(
         .await
         .map_err(|_| "Draft download timed out.".to_string())?
         .map_err(|error| redact_error(&error, "Draft download"))?;
+        let mut fetched_rows = 0;
+        let mut fetched_uids = std::collections::HashSet::with_capacity(safe.len());
         loop {
             let row = tokio::time::timeout(IMAP_COMMAND_TIMEOUT, fetched.try_next())
                 .await
@@ -235,10 +421,31 @@ pub async fn fetch_remote_drafts(
             let Some(row) = row else {
                 break;
             };
-            let Some(uid) = row.uid else { continue };
+            fetched_rows += 1;
+            if fetched_rows > safe.len() {
+                drop(fetched);
+                session.discard();
+                return Err("Draft download returned too many messages.".into());
+            }
+            let Some(uid) = row.uid else {
+                drop(fetched);
+                session.discard();
+                return Err("Draft download returned an invalid message list.".into());
+            };
+            if !safe.contains(&uid) || !fetched_uids.insert(uid) {
+                drop(fetched);
+                session.discard();
+                return Err("Draft download returned an invalid message list.".into());
+            }
             let Some(raw) = row.body() else { continue };
             if !budget.admit(raw.len(), MAX_MESSAGE_BYTES, DRAFT_BATCH_TOTAL_BYTES) {
-                continue;
+                drop(fetched);
+                session.discard();
+                return Ok(RemoteDraftSnapshot {
+                    uid_validity: Some(selected_uid_validity),
+                    uids,
+                    drafts,
+                });
             }
             let updated_at = row
                 .internal_date()
@@ -263,6 +470,23 @@ pub async fn fetch_remote_drafts(
         uids,
         drafts,
     })
+}
+
+fn fit_draft_fetches(sizes: &[(u32, Option<usize>)], remaining: usize) -> Vec<u32> {
+    let mut selected = Vec::new();
+    let mut selected_size = 0usize;
+    let mut seen = std::collections::HashSet::with_capacity(sizes.len());
+    for (uid, size) in sizes {
+        let Some(size) = size else { continue };
+        if *uid == 0 || *size > MAX_MESSAGE_BYTES || !seen.insert(*uid) {
+            continue;
+        }
+        if *size <= remaining.saturating_sub(selected_size) {
+            selected.push(*uid);
+            selected_size = selected_size.saturating_add(*size);
+        }
+    }
+    selected
 }
 
 pub(crate) fn parse_remote_draft(
@@ -400,7 +624,116 @@ pub fn extract_attachment(raw: &[u8], requested_id: &str) -> Result<(String, Vec
 
 #[cfg(test)]
 mod tests {
-    use super::parse_remote_draft;
+    use super::{
+        fit_draft_fetches, known_draft_uids_for_validity, next_draft_fetch_uids,
+        parse_remote_draft, DraftCursorKey, DraftFetchCursors, MAX_DRAFT_FETCH_ROWS_PER_PASS,
+    };
+    use crate::mail::BodyBudget;
+    use std::collections::HashSet;
+
+    #[test]
+    fn draft_scan_advances_past_unknown_ineligible_front_pages() {
+        // Failure modes:
+        // 1. Oversized or missing-size drafts remain unknown and pin every
+        //    pass to the same first UIDs.
+        // 2. The full UID inventory is lost while rotating fetch pages.
+        let key = DraftCursorKey::new("account-a", "Drafts", 7);
+        let mut cursors = DraftFetchCursors::default();
+        let inventory = (1..=201).collect::<Vec<_>>();
+        let known = HashSet::new();
+        let first = next_draft_fetch_uids(
+            &inventory,
+            &known,
+            cursors.last_uid(&key),
+            MAX_DRAFT_FETCH_ROWS_PER_PASS,
+        );
+        assert_eq!(first.first(), Some(&1));
+        assert_eq!(first.len(), MAX_DRAFT_FETCH_ROWS_PER_PASS);
+        let ineligible = first
+            .iter()
+            .enumerate()
+            .map(|(index, uid)| {
+                (
+                    *uid,
+                    (index % 2 == 0).then_some(super::MAX_MESSAGE_BYTES + 1),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(fit_draft_fetches(&ineligible, super::MAX_MESSAGE_BYTES).is_empty());
+        cursors.advance(&key, *first.last().unwrap());
+
+        let next = next_draft_fetch_uids(
+            &inventory,
+            &known,
+            cursors.last_uid(&key),
+            MAX_DRAFT_FETCH_ROWS_PER_PASS,
+        );
+        assert_eq!(next.first(), Some(&101));
+        assert_eq!(next.len(), MAX_DRAFT_FETCH_ROWS_PER_PASS);
+        assert_eq!(inventory.len(), 201);
+    }
+
+    #[test]
+    fn draft_scan_cursors_are_isolated_and_old_uidvalidity_is_removed() {
+        // Failure modes: one account or mailbox inherits another's cursor, or
+        // a recreated Drafts folder reuses the prior UID sequence.
+        let mut cursors = DraftFetchCursors::default();
+        let drafts_v7 = DraftCursorKey::new("account-a", "Drafts", 7);
+        cursors.advance(&drafts_v7, 100);
+        assert_eq!(cursors.last_uid(&drafts_v7), Some(100));
+        assert_eq!(
+            cursors.last_uid(&DraftCursorKey::new("account-b", "Drafts", 7)),
+            None
+        );
+        assert_eq!(
+            cursors.last_uid(&DraftCursorKey::new("account-a", "Sent", 7)),
+            None
+        );
+
+        let drafts_v8 = DraftCursorKey::new("account-a", "Drafts", 8);
+        assert_eq!(cursors.last_uid(&drafts_v8), None);
+        assert_eq!(cursors.len(), 0);
+        assert!(!cursors.contains(&drafts_v7));
+    }
+
+    #[test]
+    fn only_same_generation_uids_are_excluded_from_draft_fetches() {
+        // Failure modes: unknown or changed UIDVALIDITY hides current drafts
+        // because old mailbox-scoped UIDs are treated as current.
+        let known = HashSet::from([3, 8]);
+        assert!(known_draft_uids_for_validity(&known, None, 7).is_empty());
+        assert!(known_draft_uids_for_validity(&known, Some(6), 7).is_empty());
+        assert_eq!(known_draft_uids_for_validity(&known, Some(7), 7), known);
+    }
+
+    #[test]
+    fn draft_fetch_plan_respects_the_remaining_body_budget() {
+        // Failure modes:
+        // 1. Bodies are requested after the per-pass budget is spent.
+        // 2. A fetch group requests more declared bytes than remain.
+        // 3. Missing or individually oversized drafts consume the budget.
+        let sizes = [
+            (1, Some(40)),
+            (2, Some(20)),
+            (3, Some(10)),
+            (4, None),
+            (5, Some(super::MAX_MESSAGE_BYTES + 1)),
+        ];
+
+        assert_eq!(fit_draft_fetches(&sizes, 50), vec![1, 3]);
+        assert!(fit_draft_fetches(&sizes, 0).is_empty());
+    }
+
+    #[test]
+    fn actual_draft_bytes_leave_budget_for_later_reads_only_when_they_fit() {
+        // Failure modes: declared sizes are trusted over delivered bytes, or
+        // an over-budget body is admitted and keeps the pass fetching.
+        let mut budget = BodyBudget::default();
+        assert!(budget.admit(30, 50, 50));
+        assert_eq!(budget.remaining(50), 20);
+        assert!(!budget.admit(21, 50, 50));
+        assert_eq!(budget.remaining(50), 20);
+    }
 
     // Failure modes:
     // 1. Plain-text remote draft claims has_html=true so Composer forces HTML mode.

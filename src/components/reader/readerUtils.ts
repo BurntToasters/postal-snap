@@ -211,28 +211,174 @@ export async function hydrateInlineImages(
   accountId: string,
   messageId: number,
   attachments: Attachment[],
+  isCurrent: () => boolean = () => true,
 ): Promise<void> {
-  await Promise.all(
-    [...doc.querySelectorAll<HTMLImageElement>("img[data-inline-cid]")].map(
-      async (image) => {
-        const contentId = normalizeContentId(image.dataset.inlineCid ?? "");
-        const attachment = attachments.find(
-          (item) => normalizeContentId(item.contentId ?? "") === contentId,
+  const maxReferences = 100;
+  const maxSerializedBytes = 10 * 1024 * 1024;
+  const maxPixels = 20_000_000;
+  const attachmentByContentId = new Map<string, Attachment>();
+  for (const attachment of attachments) {
+    const contentId = normalizeContentId(attachment.contentId ?? "");
+    if (contentId && !attachmentByContentId.has(contentId))
+      attachmentByContentId.set(contentId, attachment);
+  }
+
+  const groups = new Map<
+    string,
+    { attachment: Attachment; images: HTMLImageElement[] }
+  >();
+  let referenceCount = 0;
+  const inlineImages = doc.querySelectorAll<HTMLImageElement>(
+    "img[data-inline-cid]",
+  );
+  for (
+    let index = 0;
+    index < Math.min(inlineImages.length, maxReferences + 1);
+    index += 1
+  ) {
+    const image = inlineImages[index];
+    if (!image) break;
+    if (referenceCount >= maxReferences) {
+      blockInlineImage(image);
+      break;
+    }
+    referenceCount += 1;
+    const contentId = normalizeContentId(image.dataset.inlineCid ?? "");
+    const attachment = attachmentByContentId.get(contentId);
+    if (!attachment) continue;
+    let group = groups.get(attachment.id);
+    if (!group) {
+      group = { attachment, images: [] };
+      groups.set(attachment.id, group);
+    }
+    group.images.push(image);
+  }
+
+  const uniqueParts = [...groups.values()];
+  let nextPart = 0;
+  let serializedBytes = 0;
+  let reservedBytes = 0;
+  let pixelCost = 0;
+
+  const worker = async () => {
+    while (isCurrent()) {
+      const part = uniqueParts[nextPart++];
+      if (!part) return;
+      const estimatedUrlBytes =
+        Math.ceil(Math.max(0, part.attachment.size) / 3) * 4 + 32;
+      const estimatedOutput = estimatedUrlBytes * part.images.length;
+      if (
+        !Number.isSafeInteger(estimatedOutput) ||
+        estimatedOutput >
+          maxSerializedBytes - serializedBytes - reservedBytes ||
+        pixelCost >= maxPixels
+      ) {
+        part.images.forEach(blockInlineImage);
+        continue;
+      }
+      reservedBytes += estimatedOutput;
+      let reservationHeld = true;
+      try {
+        const result = await withInlineImagePermit(isCurrent, () =>
+          api.readMessageInlineImage(accountId, messageId, part.attachment.id),
         );
-        if (!attachment) return;
-        try {
-          image.src = await api.readMessageInlineImage(
-            accountId,
-            messageId,
-            attachment.id,
-          );
-          image.removeAttribute("data-inline-cid");
-        } catch {
-          // A broken inline part should not prevent the message from opening.
+        reservedBytes -= estimatedOutput;
+        reservationHeld = false;
+        if (!result || !isCurrent()) return;
+        const { dataUrl, pixelCount } = result;
+        if (!dataUrl.startsWith("data:image/")) continue;
+        const actualOutput = (dataUrl.length + 32) * part.images.length;
+        if (
+          !Number.isSafeInteger(actualOutput) ||
+          actualOutput > maxSerializedBytes - serializedBytes ||
+          !Number.isSafeInteger(pixelCount) ||
+          pixelCount < 1 ||
+          pixelCount * part.images.length > maxPixels - pixelCost
+        ) {
+          part.images.forEach(blockInlineImage);
+          continue;
         }
-      },
+        serializedBytes += actualOutput;
+        pixelCost += pixelCount * part.images.length;
+        for (const image of part.images) {
+          if (!isCurrent()) return;
+          image.src = dataUrl;
+          image.removeAttribute("data-inline-cid");
+        }
+      } catch {
+        if (reservationHeld) reservedBytes -= estimatedOutput;
+        // A broken inline part should not prevent the message from opening.
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from(
+      { length: Math.min(INLINE_IMAGE_CONCURRENCY, uniqueParts.length) },
+      worker,
     ),
   );
+}
+
+const inlineImageQueue: Array<{
+  isCurrent: () => boolean;
+  resolve: (admitted: boolean) => void;
+}> = [];
+let inlineImageActive = 0;
+const INLINE_IMAGE_CONCURRENCY = 2;
+
+function withInlineImagePermit<T>(
+  isCurrent: () => boolean,
+  read: () => Promise<T>,
+): Promise<T | undefined> {
+  return new Promise((resolve, reject) => {
+    inlineImageQueue.push({
+      isCurrent,
+      resolve: (admitted) => {
+        if (!admitted || !isCurrent()) {
+          resolve(undefined);
+          return;
+        }
+        void Promise.resolve()
+          .then(() => (isCurrent() ? read() : undefined))
+          .then(resolve)
+          .catch(reject)
+          .finally(() => {
+            inlineImageActive -= 1;
+            pumpInlineImageQueue();
+          });
+      },
+    });
+    pumpInlineImageQueue();
+  });
+}
+
+function pumpInlineImageQueue(): void {
+  for (let index = inlineImageQueue.length - 1; index >= 0; index -= 1) {
+    const queued = inlineImageQueue[index];
+    if (queued && !queued.isCurrent()) {
+      inlineImageQueue.splice(index, 1);
+      queued.resolve(false);
+    }
+  }
+  while (
+    inlineImageActive < INLINE_IMAGE_CONCURRENCY &&
+    inlineImageQueue.length > 0
+  ) {
+    const next = inlineImageQueue.shift();
+    if (!next) return;
+    if (!next.isCurrent()) {
+      next.resolve(false);
+      continue;
+    }
+    inlineImageActive += 1;
+    next.resolve(true);
+  }
+}
+
+function blockInlineImage(image: HTMLImageElement): void {
+  image.dataset.inlineImageBudgetBlocked = "true";
+  image.alt = strings.reader.imagePreviewLimit;
 }
 
 /** To and Cc addresses, one per line, without blanks or repeated addresses. */

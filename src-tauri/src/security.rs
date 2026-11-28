@@ -10,6 +10,21 @@ use crate::{content_blocking, threat_blocking};
 const MAX_REMOTE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 
+fn remote_image_budget(max_bytes: usize, max_pixels: u64) -> Result<(usize, u64), String> {
+    let budget = (
+        max_bytes.min(MAX_REMOTE_IMAGE_BYTES),
+        max_pixels.min(MAX_IMAGE_PIXELS),
+    );
+    if budget.0 == 0 || budget.1 == 0 {
+        return Err("The message image preview limit has been reached.".into());
+    }
+    Ok(budget)
+}
+
+fn remote_image_chunk_size(current: usize, chunk: usize, limit: usize) -> Option<usize> {
+    current.checked_add(chunk).filter(|size| *size <= limit)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProtectionPolicy {
     pub block_advertising_and_tracking: bool,
@@ -30,6 +45,10 @@ pub enum RemoteImageResult {
     Loaded {
         #[serde(rename = "dataUrl")]
         data_url: String,
+        #[serde(rename = "byteCount")]
+        byte_count: usize,
+        #[serde(rename = "pixelCount")]
+        pixel_count: u64,
     },
     Blocked,
     ReportedThreat,
@@ -121,10 +140,13 @@ where
 pub async fn fetch_public_image(
     raw_url: &str,
     policy: ProtectionPolicy,
+    max_bytes: usize,
+    max_pixels: u64,
 ) -> Result<RemoteImageResult, String> {
+    let (max_bytes, max_pixels) = remote_image_budget(max_bytes, max_pixels)?;
     tokio::time::timeout(
         MAX_REMOTE_IMAGE_TIME,
-        fetch_public_image_inner(raw_url, policy),
+        fetch_public_image_inner(raw_url, policy, max_bytes, max_pixels),
     )
     .await
     .map_err(|_| "The remote image took too long to load.".to_string())?
@@ -198,15 +220,17 @@ const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 
 /// Header-only decode budget. Unknown types and unparseable headers fail closed.
 pub fn image_within_pixel_limit(bytes: &[u8], mime: &str) -> bool {
-    let Some((width, height)) = image_dimensions(bytes, mime) else {
-        return false;
-    };
+    image_pixel_count(bytes, mime, MAX_IMAGE_PIXELS).is_some()
+}
+
+pub(crate) fn image_pixel_count(bytes: &[u8], mime: &str, max_pixels: u64) -> Option<u64> {
+    let (width, height) = image_dimensions(bytes, mime)?;
     let (width, height) = (u64::from(width), u64::from(height));
-    width > 0
-        && height > 0
-        && width <= MAX_IMAGE_SIDE
-        && height <= MAX_IMAGE_SIDE
-        && width * height <= MAX_IMAGE_PIXELS
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return None;
+    }
+    let pixels = width.checked_mul(height)?;
+    (pixels <= MAX_IMAGE_PIXELS && pixels <= max_pixels).then_some(pixels)
 }
 
 fn image_dimensions(bytes: &[u8], mime: &str) -> Option<(u32, u32)> {
@@ -337,6 +361,8 @@ fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 async fn fetch_public_image_inner(
     raw_url: &str,
     policy: ProtectionPolicy,
+    max_bytes: usize,
+    max_pixels: u64,
 ) -> Result<RemoteImageResult, String> {
     let mut target = validate_public_url(raw_url, None, policy).await?;
     for _ in 0..5 {
@@ -394,7 +420,7 @@ async fn fetch_public_image_inner(
         }
         if response
             .content_length()
-            .is_some_and(|size| size as usize > MAX_REMOTE_IMAGE_BYTES)
+            .is_some_and(|size| size > max_bytes as u64)
         {
             return Err("The remote image is too large.".into());
         }
@@ -402,25 +428,35 @@ async fn fetch_public_image_inner(
             response
                 .content_length()
                 .unwrap_or_default()
-                .min(MAX_REMOTE_IMAGE_BYTES as u64) as usize,
+                .min(max_bytes as u64) as usize,
         );
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|_| "Could not read this remote image.".to_string())?
         {
-            if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_IMAGE_BYTES {
+            if remote_image_chunk_size(bytes.len(), chunk.len(), max_bytes).is_none() {
                 return Err("The remote image is too large.".into());
             }
+            bytes
+                .try_reserve_exact(chunk.len())
+                .map_err(|_| "Could not load this remote image.".to_string())?;
             bytes.extend_from_slice(&chunk);
         }
         let sniffed = detect_image_mime(&bytes)
             .ok_or_else(|| "The remote resource is not a supported image.".to_string())?;
-        if !image_within_pixel_limit(&bytes, sniffed) {
-            return Err("The remote resource is not a supported image.".into());
-        }
+        let pixel_count = image_pixel_count(&bytes, sniffed, max_pixels)
+            .ok_or_else(|| "The remote image exceeds the message preview limit.".to_string())?;
+        let byte_count = bytes.len();
+        let prefix = format!("data:{sniffed};base64,");
+        let encoded_len = bytes.len().div_ceil(3) * 4;
+        let mut data_url = String::with_capacity(prefix.len() + encoded_len);
+        data_url.push_str(&prefix);
+        STANDARD.encode_string(&bytes, &mut data_url);
         return Ok(RemoteImageResult::Loaded {
-            data_url: format!("data:{sniffed};base64,{}", STANDARD.encode(bytes)),
+            data_url,
+            byte_count,
+            pixel_count,
         });
     }
     Err("The image server redirected too many times.".into())
@@ -684,6 +720,8 @@ mod tests {
             fetch_public_image(
                 "https://images.example.test/email/track/pixel.gif",
                 ProtectionPolicy::STRICT,
+                MAX_REMOTE_IMAGE_BYTES,
+                MAX_IMAGE_PIXELS,
             )
             .await
             .unwrap(),
@@ -707,9 +745,14 @@ mod tests {
             assert!(matches!(target, PublicImageTarget::ReportedThreat));
         }
         assert_eq!(
-            fetch_public_image(&url, ProtectionPolicy::STRICT)
-                .await
-                .unwrap(),
+            fetch_public_image(
+                &url,
+                ProtectionPolicy::STRICT,
+                MAX_REMOTE_IMAGE_BYTES,
+                MAX_IMAGE_PIXELS,
+            )
+            .await
+            .unwrap(),
             RemoteImageResult::ReportedThreat,
         );
     }
@@ -1061,6 +1104,26 @@ mod tests {
         assert!(!image_within_pixel_limit(&gif_header(16, 16), "image/png"));
     }
 
+    #[test]
+    fn image_pixel_count_obeys_the_remaining_operation_budget() {
+        let image = png_header(100, 100);
+        assert_eq!(image_pixel_count(&image, "image/png", 10_000), Some(10_000));
+        assert_eq!(image_pixel_count(&image, "image/png", 9_999), None);
+        assert_eq!(image_pixel_count(&image, "image/jpeg", 10_000), None);
+    }
+
+    #[test]
+    fn remote_image_budgets_are_capped_and_reject_zero_or_overflow() {
+        assert_eq!(
+            remote_image_budget(usize::MAX, u64::MAX),
+            Ok((MAX_REMOTE_IMAGE_BYTES, MAX_IMAGE_PIXELS))
+        );
+        assert!(remote_image_budget(0, 1).is_err());
+        assert!(remote_image_chunk_size(usize::MAX, 1, MAX_REMOTE_IMAGE_BYTES).is_none());
+        assert_eq!(remote_image_chunk_size(7, 3, 10), Some(10));
+        assert_eq!(remote_image_chunk_size(7, 4, 10), None);
+    }
+
     #[tokio::test]
     async fn protection_toggles_skip_list_checks_but_keep_ssrf_rules() {
         let tracker = validate_public_url_with_resolver(
@@ -1148,10 +1211,17 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(RemoteImageResult::Loaded {
-                data_url: "data:image/png;base64,".into()
+                data_url: "data:image/png;base64,".into(),
+                byte_count: 4,
+                pixel_count: 9,
             })
             .unwrap(),
-            serde_json::json!({"status": "loaded", "dataUrl": "data:image/png;base64,"})
+            serde_json::json!({
+                "status": "loaded",
+                "dataUrl": "data:image/png;base64,",
+                "byteCount": 4,
+                "pixelCount": 9
+            })
         );
         assert_eq!(
             serde_json::to_value(RemoteImageResult::ReportedThreat).unwrap(),

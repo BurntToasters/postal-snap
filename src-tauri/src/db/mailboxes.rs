@@ -880,6 +880,34 @@ impl Database {
             .map_err(db_error)
     }
 
+    /// Pending moves and copies can make a mailbox's eventual membership
+    /// differ from the current server snapshot. Refuse exports until they are
+    /// replayed or reviewed.
+    pub fn mailbox_has_pending_transfer(
+        &self,
+        account_id: &str,
+        mailbox_id: i64,
+    ) -> Result<bool, String> {
+        self.read_conn()?
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM messages m
+                     WHERE m.account_id=?1 AND m.pending_move_to IS NOT NULL
+                       AND (m.mailbox_id=?2 OR m.pending_move_to=?2)
+                 ) OR EXISTS(
+                     SELECT 1 FROM offline_ops o
+                     JOIN mailboxes f ON f.id=?2 AND f.account_id=o.account_id
+                     WHERE o.account_id=?1 AND o.kind IN ('move','copy')
+                       AND o.state IN ('queued','needs_attention')
+                       AND (json_extract(o.payload,'$.source')=f.name
+                            OR json_extract(o.payload,'$.destination')=f.name)
+                 )",
+                params![account_id, mailbox_id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)
+    }
+
     pub fn set_backfill(
         &self,
         mailbox_id: i64,

@@ -7,19 +7,14 @@ use crate::security::redact_error;
 const MAX_CALDAV_RESPONSE_BYTES: usize = 1024 * 1024;
 
 async fn read_caldav_body(response: reqwest::Response) -> Result<String, String> {
-    if let Some(len) = response.content_length() {
-        if len > MAX_CALDAV_RESPONSE_BYTES as u64 {
-            return Err("iCloud alias response exceeded the size limit.".into());
-        }
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| redact_error(&error, "iCloud alias discovery"))?;
-    if bytes.len() > MAX_CALDAV_RESPONSE_BYTES {
-        return Err("iCloud alias response exceeded the size limit.".into());
-    }
-    String::from_utf8(bytes.to_vec())
+    let bytes = super::body_limit::read_response_body_limited(
+        response,
+        MAX_CALDAV_RESPONSE_BYTES,
+        "iCloud alias discovery",
+        "iCloud alias response exceeded the size limit.",
+    )
+    .await?;
+    String::from_utf8(bytes)
         .map_err(|_| "iCloud alias service returned an unreadable reply.".into())
 }
 

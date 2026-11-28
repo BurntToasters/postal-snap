@@ -1080,7 +1080,15 @@ async fn import_remote_drafts_locked(
         .db
         .remote_draft_uids(account_id, mailbox, uid_validity)
         .unwrap_or_default();
-    let snapshot = match mail::fetch_remote_drafts(account, password, mailbox, &known).await {
+    let snapshot = match mail::fetch_remote_drafts_for_validity(
+        account,
+        password,
+        mailbox,
+        &known,
+        uid_validity,
+    )
+    .await
+    {
         Ok(snapshot) => snapshot,
         Err(_) => return,
     };
