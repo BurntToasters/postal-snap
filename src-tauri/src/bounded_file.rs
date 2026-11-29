@@ -587,7 +587,7 @@ mod linux_file_metadata {
         const VERSION: u32 = 0x0002;
         const ACL_GROUP_OBJ: u16 = 0x0004;
         const ACL_MASK: u16 = 0x0010;
-        if acl.len() < 4 || (acl.len() - 4) % 8 != 0 {
+        if acl.len() < 4 || !(acl.len() - 4).is_multiple_of(8) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "access ACL has an unsupported shape",
@@ -600,7 +600,7 @@ mod linux_file_metadata {
             ));
         }
         let mut restricted = acl.to_vec();
-        for entry in restricted[4..].chunks_exact_mut(8) {
+        for entry in restricted[4..].as_chunks_mut::<8>().0 {
             let tag = u16::from_ne_bytes(entry[..2].try_into().unwrap());
             if tag == ACL_GROUP_OBJ || tag == ACL_MASK {
                 entry[2..4].copy_from_slice(&0_u16.to_ne_bytes());
