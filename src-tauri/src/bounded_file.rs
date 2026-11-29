@@ -643,7 +643,7 @@ mod macos_file_metadata {
     const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
 
     const FILESEC_ACL: libc::c_int = 5;
-    const ACL_REMOVE_SENTINEL: *const c_void = 1_usize as *const c_void;
+    const ACL_REMOVE_SENTINEL: *const c_void = std::ptr::without_provenance(1);
 
     #[link(name = "System")]
     extern "C" {
@@ -1146,9 +1146,12 @@ mod tests {
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
 
         #[cfg(target_os = "linux")]
-        assert_eq!(linux_file_metadata::read_access_acl(file).unwrap(), None);
+        assert_eq!(
+            super::linux_file_metadata::read_access_acl(file).unwrap(),
+            None
+        );
         #[cfg(target_os = "macos")]
-        assert!(!macos_file_metadata::has_extended_acl(file).unwrap());
+        assert!(!super::macos_file_metadata::has_extended_acl(file).unwrap());
     }
 
     #[test]
