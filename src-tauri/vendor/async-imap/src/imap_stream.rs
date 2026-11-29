@@ -23,6 +23,8 @@ pub struct ImapStream<R: Read + Write> {
     /// If the buffer contains less than this, it is a waste of time to try to parse it.
     /// If unknown, set it to 0, so decoding is always attempted.
     decode_needs: usize,
+    /// Bytes already searched for a response line ending.
+    scanned: usize,
     /// The buffer.
     buffer: Buffer,
 
@@ -43,6 +45,7 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
             inner,
             buffer: Buffer::new(),
             decode_needs: 0,
+            scanned: 0,
             read_closed: false,
         }
     }
@@ -95,22 +98,36 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
             return Ok(None);
         }
 
+        // Some extension parsers treat a partial line as invalid. Only offer
+        // input through a CRLF, keeping a coalesced next response intact.
+        let used = self.buffer.used();
+        let start = self.scanned.saturating_sub(1);
+        self.scanned = used;
+        let Some(last) = self.buffer.block[start..used]
+            .windows(2)
+            .rposition(|pair| pair == b"\r\n")
+        else {
+            return Ok(None);
+        };
+        let end = start + last + 2;
         let block = self.buffer.take_block();
         // Be aware, now self.buffer is invalid until block is returned or reset!
 
         let res = ResponseData::try_new_or_recover(block, |buf| {
-            let buf = &buf[..self.buffer.used()];
             log::trace!("decode: IMAP response received");
-            match imap_proto::parser::parse_response(buf) {
+            match imap_proto::parser::parse_response(&buf[..end]) {
                 Ok((remaining, response)) => {
                     // TODO: figure out if we can use a minimum required size for a response.
                     self.decode_needs = 0;
-                    self.buffer.reset_with_data(remaining).map_err(Some)?;
+                    self.scanned = 0;
+                    self.buffer
+                        .reset_with_data(&buf[end - remaining.len()..used])
+                        .map_err(Some)?;
                     Ok(response)
                 }
                 Err(nom::Err::Incomplete(Needed::Size(min))) => {
                     log::trace!("decode: incomplete data, need minimum {min} bytes");
-                    self.decode_needs = self.buffer.used() + usize::from(min);
+                    self.decode_needs = end.saturating_add(usize::from(min));
                     Err(None)
                 }
                 Err(nom::Err::Incomplete(_)) => {
@@ -501,6 +518,27 @@ mod tests {
 
         // IMAP stream should end even though underlying stream fails only once.
         assert!(imap_stream.next().await.is_none());
+    }
+
+    #[test]
+    fn identification_survives_each_fragment_boundary() {
+        // A partial ID can look invalid to the extension parser. The tagged
+        // completion can also share the final read with the ID response.
+        let reply = b"* ID (\"name\" \"Mail server\" \"version\" NIL)\r\n";
+        let done = b"A0002 OK done\r\n";
+        for split in 0..reply.len() {
+            let mut stream = ImapStream::new(FailingStream::new(b""));
+            stream.buffer.free_as_mut_slice()[..split].copy_from_slice(&reply[..split]);
+            stream.buffer.extend_used(split);
+            assert!(stream.decode().unwrap().is_none(), "split {split}");
+            let tail = [&reply[split..], done.as_slice()].concat();
+            stream.buffer.free_as_mut_slice()[..tail.len()].copy_from_slice(&tail);
+            stream.buffer.extend_used(tail.len());
+            let id = stream.decode().unwrap().unwrap();
+            assert!(matches!(id.parsed(), imap_proto::Response::Id(_)));
+            let tagged = stream.decode().unwrap().unwrap();
+            assert!(matches!(tagged.parsed(), imap_proto::Response::Done { .. }));
+        }
     }
 
     #[test]

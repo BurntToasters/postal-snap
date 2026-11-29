@@ -1171,7 +1171,9 @@ describe("SettingsDialog component", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Test connection" }),
     );
-    expect(await screen.findByText(/Connected and in sync/)).toBeVisible();
+    expect(
+      await screen.findByText(/Incoming and outgoing sign-in succeeded/),
+    ).toBeVisible();
     expect(api.testSavedAccount).toHaveBeenCalledWith("account-1");
 
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
