@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "downloadedAt": "2026-11-16T09:50:36.856Z",
-  "tweetfeedManifestGeneratedAt": "2026-11-16T09:45:35Z",
+  "downloadedAt": "2026-11-29T05:45:00.924Z",
+  "tweetfeedManifestGeneratedAt": "2026-11-29T05:30:38Z",
   "sources": [
     {
       "kind": "easylist",
@@ -9,10 +9,10 @@
       "title": "EasyList",
       "header": "[Adblock Plus 2.0]",
       "url": "https://easylist.to/easylist/easylist.txt",
-      "version": "202611160938",
-      "commit": "66988f0f94a6437d82467bb5af94505d92378579",
-      "bytes": 2032517,
-      "sha256": "922dd32bd7e60fb23921bfa56e29d7d7d35afef2eb0158c45f7199ac68878571"
+      "version": "202611290539",
+      "commit": "1be2611224a9afa784b976cc43b9c1236c352f25",
+      "bytes": 2096020,
+      "sha256": "a9cdffde6ad0b6f84e6846429bcc9df8250744405f7ea63e5b35d4739dd81601"
     },
     {
       "kind": "easylist",
@@ -20,10 +20,10 @@
       "title": "EasyPrivacy",
       "header": "[Adblock Plus 1.1]",
       "url": "https://easylist.to/easylist/easyprivacy.txt",
-      "version": "202611160946",
-      "commit": "2be3e8d2a881a9bc243ce671644684d167301024",
-      "bytes": 1517598,
-      "sha256": "10fc7cc6b8c76b8feeac12ed6139eb186839215b193743a541c4d00801f7dbc5"
+      "version": "202611290539",
+      "commit": "1be2611224a9afa784b976cc43b9c1236c352f25",
+      "bytes": 1525379,
+      "sha256": "2abb33705800f81651cb324a69c7fa1749ab4bca188f6443d0648dcd7d582c9c"
     },
     {
       "kind": "license-cc-by-sa",
@@ -36,21 +36,21 @@
       "kind": "tweetfeed-domains",
       "file": "tweetfeed-domains.txt",
       "url": "https://api.tweetfeed.live/v1/blocklist/domains.txt",
-      "updated": "2026-11-16T09:45:29Z",
-      "entries": 2703,
-      "publishedSha256": "94629eda3d2d35a8a1883198f022623d00101af0c6694d1133d11e805acb779c",
-      "bytes": 54582,
-      "sha256": "94629eda3d2d35a8a1883198f022623d00101af0c6694d1133d11e805acb779c"
+      "updated": "2026-11-29T03:45:31Z",
+      "entries": 2009,
+      "publishedSha256": "891612b7e29687abcaef9612ebc5dd596617bdd48b57006dfe44fe1bb58438f2",
+      "bytes": 40339,
+      "sha256": "891612b7e29687abcaef9612ebc5dd596617bdd48b57006dfe44fe1bb58438f2"
     },
     {
       "kind": "tweetfeed-urls",
       "file": "tweetfeed-urls.txt",
       "url": "https://api.tweetfeed.live/v1/blocklist/urls.txt",
-      "updated": "2026-11-16T09:45:29Z",
-      "entries": 3266,
-      "publishedSha256": "b2957fa5c1e1f6eff76464741f844283a5df6dbcdbf11d910dd71652165186a5",
-      "bytes": 98079,
-      "sha256": "b2957fa5c1e1f6eff76464741f844283a5df6dbcdbf11d910dd71652165186a5"
+      "updated": "2026-11-29T03:45:31Z",
+      "entries": 2746,
+      "publishedSha256": "34a589aabf9488e15716dca3840c39c95d33fbe163601291185d53ba17524899",
+      "bytes": 87085,
+      "sha256": "34a589aabf9488e15716dca3840c39c95d33fbe163601291185d53ba17524899"
     },
     {
       "kind": "license-cc0",
