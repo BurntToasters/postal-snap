@@ -108,7 +108,9 @@ test("tests a saved account through the native boundary", async ({ page }) => {
   expect(await commandArgs(page, "test_saved_account")).toMatchObject({
     accountId: "account-1",
   });
-  await expect(page.getByText(/Connected and in sync/)).toBeVisible();
+  await expect(
+    page.getByText(/Incoming and outgoing sign-in succeeded/),
+  ).toBeVisible();
 });
 
 test("clears downloads only after confirmation", async ({ page }) => {

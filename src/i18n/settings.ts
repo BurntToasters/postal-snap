@@ -265,7 +265,7 @@ export const settings = {
   clearAccountMail: "Clear this account's downloaded mail",
   testConnection: "Test connection",
   testingConnection: "Testing…",
-  connectionHealthy: "Connected and in sync",
+  connectionHealthy: "Incoming and outgoing sign-in succeeded",
   updatePassword: "Update password",
   newPassword: "New password",
   passwordUpdated: "Password updated and connection verified.",

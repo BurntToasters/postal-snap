@@ -22,6 +22,8 @@ Postal Snap is a calm, accessible desktop email client. Mail stays on your compu
 
 ## Changes in `v0.5.4-beta.4:`
 
+- **FIX - Mail sync after sign-in.** Beta 3 could sign in successfully and then stop before loading folders when an IMAP reply arrived in pieces. This affected iCloud Mail and could affect other IMAP accounts. Test connection now reports whether incoming and outgoing sign-in succeeded.
+
 ## Changes in `v0.5.4-beta.3:`
 
 - **FIX - Empty Trash and Junk.** Emptying either folder preserves messages with pending moves. If the mail server cannot delete just the selected messages, Postal Snap stops before marking anything for deletion.
