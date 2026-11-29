@@ -609,6 +609,7 @@ async fn write_user_chosen_file_with_snapshot(
     .await
 }
 
+#[cfg(test)]
 async fn write_user_chosen_file_with<F>(path: &Path, bytes: &[u8], write: F) -> Result<(), String>
 where
     F: FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()> + Send + 'static,

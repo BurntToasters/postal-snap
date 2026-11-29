@@ -1541,8 +1541,8 @@ mod tests {
 
     #[tokio::test]
     async fn empty_folder_without_uidplus_refuses_before_flagging_messages() {
-        // Failure modes: the client marks mail before learning UID EXPUNGE is
-        // unavailable, or falls back to mailbox-wide EXPUNGE.
+        // Failure modes: the wrong folder is selected, the no-UIDPLUS refusal
+        // is skipped, or a message is flagged, moved, closed, or expunged.
         let (port, command_log, server) = crate::mail::test_tls::spawn_imap_server(|tag, verb, rest| {
             let tag = tag.to_string();
             let verb = verb.to_string();
@@ -1577,19 +1577,32 @@ mod tests {
         assert!(commands
             .iter()
             .any(|command| command.contains(" CAPABILITY")));
-        assert!(commands
-            .iter()
-            .any(|command| command.contains(" SELECT Trash")));
+        assert!(
+            commands.iter().any(|command| {
+                command
+                    .split_once(' ')
+                    .is_some_and(|(_, rest)| matches!(rest, "SELECT Trash" | "SELECT \"Trash\""))
+            }),
+            "Empty Trash must select Trash."
+        );
         assert!(commands
             .iter()
             .any(|command| command.contains(" UID SEARCH ALL")));
-        assert!(!commands
-            .iter()
-            .any(|command| command.contains(" UID STORE ")));
-        assert!(!commands
-            .iter()
-            .any(|command| command.ends_with(" UID EXPUNGE")));
-        assert!(!commands.iter().any(|command| command.ends_with(" EXPUNGE")));
+        let has_deletion_mutation = |command: &String| {
+            let mut parts = command.split_whitespace().skip(1);
+            match parts.next().map(str::to_ascii_uppercase).as_deref() {
+                Some("STORE" | "MOVE" | "EXPUNGE" | "CLOSE") => true,
+                Some("UID") => matches!(
+                    parts.next().map(str::to_ascii_uppercase).as_deref(),
+                    Some("STORE" | "MOVE" | "EXPUNGE")
+                ),
+                _ => false,
+            }
+        };
+        assert!(
+            !commands.iter().any(has_deletion_mutation),
+            "No deletion mutation may be sent without UIDPLUS."
+        );
 
         crate::mail::pool::forget(&account.summary.id);
         server.abort();

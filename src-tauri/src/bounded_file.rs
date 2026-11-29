@@ -47,6 +47,7 @@ pub(crate) enum AtomicFilePolicy {
 
 /// Write a sibling stage and replace the chosen destination only after write,
 /// flush, permission, and sync steps succeed.
+#[cfg(test)]
 pub(crate) fn atomic_replace_file<F>(
     destination: &Path,
     policy: AtomicFilePolicy,
@@ -158,6 +159,7 @@ pub(crate) struct AtomicFileStage {
 }
 
 impl AtomicFileStage {
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
