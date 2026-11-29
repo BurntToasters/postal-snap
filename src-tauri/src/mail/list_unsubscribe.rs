@@ -168,15 +168,9 @@ pub(crate) fn normalize_post(raw: &str) -> Option<String> {
     (!value.is_empty() && value.len() <= MAX_POST_BYTES).then_some(value)
 }
 
-/// One-click target: first https URI, and only with the exact Post value.
-pub(crate) fn one_click_url(list: &str, post: Option<&str>) -> Option<Url> {
-    if post.map(str::trim) != Some(ONE_CLICK_BODY) {
-        return None;
-    }
-    accepted_uris(list).into_iter().find_map(|uri| match uri {
-        Uri::Https(url) => Some(url),
-        Uri::Mailto(_) => None,
-    })
+/// Sender-supplied headers cannot prove the required DKIM coverage.
+pub(crate) fn one_click_url(_list: &str, _post: Option<&str>) -> Option<Url> {
+    None
 }
 
 pub fn options(list: Option<&str>, post: Option<&str>) -> Option<UnsubscribeOptions> {
@@ -294,7 +288,7 @@ mod tests {
         assert_eq!(normalize_post(&"x".repeat(200)), None);
         assert_eq!(normalize_post(""), None);
         let list = "<https://a.example/u>";
-        assert!(one_click_url(list, Some(POST)).is_some());
+        assert!(one_click_url(list, Some(POST)).is_none());
         assert!(one_click_url(list, Some("list-unsubscribe=one-click")).is_none());
         assert!(one_click_url(list, Some("List-Unsubscribe=One-Click; x=1")).is_none());
         assert!(one_click_url(list, Some("List-Unsubscribe=Other")).is_none());
@@ -305,13 +299,24 @@ mod tests {
     fn one_click_needs_an_https_target() {
         assert!(one_click_url("<mailto:u@a.example>", Some(POST)).is_none());
         assert!(one_click_url("<http://a.example/u>", Some(POST)).is_none());
-        let url = one_click_url(
+        assert!(one_click_url(
             "<mailto:u@a.example>, <HTTPS://A.example/u?x=1>",
             Some(POST),
         )
-        .unwrap();
-        assert_eq!(url.scheme(), "https");
-        assert_eq!(url.host_str(), Some("a.example"));
+        .is_none());
+    }
+
+    #[test]
+    fn sender_supplied_headers_do_not_prove_dkim_coverage() {
+        // Failure modes:
+        // 1. Unsigned mail enables one-click from the two list headers.
+        // 2. A signature covering only one list field is treated as coverage.
+        // 3. Sender-supplied Authentication-Results is trusted as verification.
+        // 4. The offer is suppressed but the native POST still accepts headers.
+        let list = "<https://a.example/u>";
+        assert!(one_click_url(list, Some(POST)).is_none());
+        let options = options(Some(list), Some(POST)).unwrap();
+        assert!(!options.one_click);
     }
 
     #[test]
@@ -323,7 +328,7 @@ mod tests {
             Some(POST),
         )
         .unwrap();
-        assert!(both.one_click);
+        assert!(!both.one_click);
         assert_eq!(both.https_host.as_deref(), Some("a.example"));
         assert_eq!(
             both.mailto.as_deref(),

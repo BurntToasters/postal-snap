@@ -19,6 +19,13 @@ use crate::{
     opened_mail, security,
 };
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineImageResult {
+    data_url: String,
+    pixel_count: u64,
+}
+
 #[tauri::command]
 pub async fn save_attachment(
     account_id: String,
@@ -46,6 +53,7 @@ pub async fn save_attachment(
     let destination = destination
         .into_path()
         .map_err(|_| "Choose a valid save location.".to_string())?;
+    let destination_snapshot = snapshot_user_chosen_destination(&destination).await?;
     ensure_message_content_for(&account_id, message_id, &state, Need::Full).await?;
     let raw = state.db.raw_message(message_id, &account_id)?;
     let raw_clone = raw.clone();
@@ -74,7 +82,7 @@ pub async fn save_attachment(
     if !confirm_risky_files(&app, risky).await? {
         return Ok(());
     }
-    write_user_chosen_file(&destination, &bytes).await?;
+    write_user_chosen_file_with_snapshot(&destination, destination_snapshot, &bytes).await?;
     crate::download_mark::mark_downloaded(&destination);
     Ok(())
 }
@@ -574,85 +582,64 @@ const USER_SAVE_FAILURE: &str = "Could not save the attachment at that location.
 /// Write attachment bytes to the exact path the user chose. Never follows a
 /// symlink or reparse point; overwrites an existing regular file in place only.
 pub(crate) async fn write_user_chosen_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(USER_SAVE_FAILURE.into());
-            }
-            let file = open_user_file_for_overwrite(path)
-                .await
-                .map_err(|_| USER_SAVE_FAILURE.to_string())?;
-            let opened_meta = file
-                .metadata()
-                .await
-                .map_err(|_| USER_SAVE_FAILURE.to_string())?;
-            if opened_meta.file_type().is_symlink() || !opened_meta.is_file() {
-                return Err(USER_SAVE_FAILURE.into());
-            }
-            #[cfg(windows)]
-            windows_write_identity_matches(path, &file)
-                .await
-                .map_err(|_| USER_SAVE_FAILURE.to_string())?;
-            file.set_len(0)
-                .await
-                .map_err(|_| USER_SAVE_FAILURE.to_string())?;
-            write_all_or_remove(file, path, bytes, false)
-                .await
-                .map_err(|_| USER_SAVE_FAILURE.to_string())?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let file = open_user_file_exclusive(path)
-                .await
-                .map_err(|_| USER_SAVE_FAILURE.to_string())?;
-            write_all_or_remove(file, path, bytes, true)
-                .await
-                .map_err(|_| USER_SAVE_FAILURE.to_string())?;
-        }
-        Err(_) => return Err(USER_SAVE_FAILURE.into()),
-    }
-    Ok(())
+    let snapshot = snapshot_user_chosen_destination(path).await?;
+    write_user_chosen_file_with_snapshot(path, snapshot, bytes).await
 }
 
-async fn open_user_file_for_overwrite(path: &Path) -> io::Result<tokio::fs::File> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    options.open(path).await
-}
-
-async fn open_user_file_exclusive(path: &Path) -> io::Result<tokio::fs::File> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    options.open(path).await
-}
-
-#[cfg(windows)]
-async fn windows_write_identity_matches(
+async fn snapshot_user_chosen_destination(
     path: &Path,
-    content: &tokio::fs::File,
-) -> Result<(), io::Error> {
-    use windows::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
-    };
+) -> Result<bounded_file::AtomicFileSnapshot, String> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || bounded_file::snapshot_destination(&path))
+        .await
+        .map_err(|_| USER_SAVE_FAILURE.to_string())?
+        .map_err(|_| USER_SAVE_FAILURE.to_string())
+}
 
-    let mut attr_opts = tokio::fs::OpenOptions::new();
-    attr_opts.access_mode(FILE_READ_ATTRIBUTES.0);
-    attr_opts.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
-    attr_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
-    let attr = attr_opts.open(path).await?;
+async fn write_user_chosen_file_with_snapshot(
+    path: &Path,
+    snapshot: bounded_file::AtomicFileSnapshot,
+    bytes: &[u8],
+) -> Result<(), String> {
+    write_user_chosen_file_with_snapshot_and(path, snapshot, bytes, |stage, content| {
+        use std::io::Write as _;
+        stage.write_all(content)?;
+        stage.flush()
+    })
+    .await
+}
 
-    let content_std = content.try_clone().await?.into_std().await;
-    let attr_std = attr.try_clone().await?.into_std().await;
-    let content_id = same_file::Handle::from_file(content_std)?;
-    let attr_id = same_file::Handle::from_file(attr_std)?;
-    if content_id != attr_id {
-        return Err(io::Error::other("path identity mismatch"));
-    }
-    Ok(())
+#[cfg(test)]
+async fn write_user_chosen_file_with<F>(path: &Path, bytes: &[u8], write: F) -> Result<(), String>
+where
+    F: FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()> + Send + 'static,
+{
+    let snapshot = snapshot_user_chosen_destination(path).await?;
+    write_user_chosen_file_with_snapshot_and(path, snapshot, bytes, write).await
+}
+
+async fn write_user_chosen_file_with_snapshot_and<F>(
+    path: &Path,
+    snapshot: bounded_file::AtomicFileSnapshot,
+    bytes: &[u8],
+    write: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()> + Send + 'static,
+{
+    let path = path.to_owned();
+    let bytes = bytes.to_vec();
+    tokio::task::spawn_blocking(move || {
+        bounded_file::atomic_replace_file_with_snapshot(
+            &path,
+            snapshot,
+            bounded_file::AtomicFilePolicy::PreserveExisting,
+            |stage| write(stage, &bytes),
+        )
+    })
+    .await
+    .map_err(|_| USER_SAVE_FAILURE.to_string())?
+    .map_err(|_| USER_SAVE_FAILURE.to_string())
 }
 
 /// O_EXCL-style open: fails on any existing entry, including a symlink.
@@ -1191,7 +1178,7 @@ pub async fn read_message_inline_image(
     message_id: i64,
     attachment_id: String,
     state: State<'_, AppState>,
-) -> CommandResult<String> {
+) -> CommandResult<InlineImageResult> {
     let cached = state.db.message_meta(message_id, &account_id)?;
     ensure_message_content_for(&account_id, message_id, &state, Need::Full).await?;
     let raw = state.db.raw_message(message_id, &account_id)?;
@@ -1217,9 +1204,13 @@ pub async fn read_message_inline_image(
     .map_err(|_| "Could not load the inline image.".to_string())??;
     let _ = content_type;
     let sniffed = security::detect_image_mime(&bytes)
-        .filter(|mime| security::image_within_pixel_limit(&bytes, mime))
         .ok_or_else(|| "This inline image format is not supported.".to_string())?;
-    Ok(format!("data:{sniffed};base64,{}", STANDARD.encode(bytes)))
+    let pixel_count = security::image_pixel_count(&bytes, sniffed, 20_000_000)
+        .ok_or_else(|| "This inline image format is not supported.".to_string())?;
+    Ok(InlineImageResult {
+        data_url: format!("data:{sniffed};base64,{}", STANDARD.encode(bytes)),
+        pixel_count,
+    })
 }
 
 /// Compose previews decode at most this many image bytes.
@@ -1659,6 +1650,23 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"updated");
     }
 
+    #[tokio::test]
+    async fn selected_absent_attachment_destination_is_not_replaced() {
+        // Failure mode: a file created after the save dialog is silently overwritten.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.bin");
+        let snapshot = bounded_file::snapshot_destination(&path).unwrap();
+        std::fs::write(&path, b"concurrent file").unwrap();
+
+        let error =
+            super::write_user_chosen_file_with_snapshot(&path, snapshot, b"attachment bytes")
+                .await
+                .unwrap_err();
+
+        assert_eq!(error, USER_SAVE_FAILURE);
+        assert_eq!(std::fs::read(&path).unwrap(), b"concurrent file");
+    }
+
     struct FailingWriter;
 
     impl tokio::io::AsyncWrite for FailingWriter {
@@ -1691,9 +1699,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("note.txt");
         std::fs::write(&path, b"keep me").unwrap();
-        assert!(write_all_or_remove(FailingWriter, &path, b"data", false)
-            .await
-            .is_err());
+        let error = super::write_user_chosen_file_with(&path, b"replacement", |file, _| {
+            use std::io::Write as _;
+            file.write_all(b"partial")?;
+            Err(io::Error::other("simulated flush failure"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error, USER_SAVE_FAILURE);
         assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
     }
 

@@ -417,4 +417,13 @@ export const mail = {
     count === 1 ? "Imported 1 message." : `Imported ${count} messages.`,
   mboxSkippedCount: (count: number) =>
     count === 1 ? "1 message was skipped." : `${count} messages were skipped.`,
+  mboxExportIncomplete: (exported: number, skipped: number) =>
+    `No file was saved because a complete mailbox snapshot could not be verified. ${exported} messages were read; ${skipped} could not be included. Sync all mail and try again; any earlier archive was left unchanged.`,
+  mboxImportInterrupted: (
+    confirmed: number,
+    skipped: number,
+    uncertain: number,
+    cancelled: boolean,
+  ) =>
+    `Import ${cancelled ? "cancelled" : "stopped after a failure"}. Confirmed: ${confirmed}; skipped: ${skipped}; uncertain: ${uncertain}. ${uncertain > 0 ? "Check the mailbox before importing again; an uncertain message may have arrived." : confirmed > 0 ? "Confirmed messages remain; check the mailbox before repeating." : "No messages were confirmed."}`,
 } as const;

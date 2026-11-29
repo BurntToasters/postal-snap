@@ -138,6 +138,47 @@ describe("account setup", () => {
     expect(ports[1].value).toBe("587");
   });
 
+  it("requires manual host entry for untrusted SRV discovery", async () => {
+    vi.mocked(api.discoverMailSettings).mockResolvedValue({
+      status: "found",
+      providerId: "srv",
+      providerName: "example.com",
+      accountProvider: "manual",
+      source: "srv",
+      imap: {
+        host: "imap.redirected.example",
+        port: 993,
+        tlsMode: "tls",
+        username: "sam@example.com",
+      },
+      smtp: {
+        host: "smtp.redirected.example",
+        port: 465,
+        tlsMode: "tls",
+        username: "sam@example.com",
+      },
+      appPasswordPolicy: "none",
+      passwordFormat: "standard",
+    });
+
+    render(<SetupWizard onComplete={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /Other email/i }));
+    fireEvent.change(screen.getByLabelText(/Email address/i), {
+      target: { value: "sam@example.com" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Find settings/i }));
+
+    await waitFor(() =>
+      expect(api.discoverMailSettings).toHaveBeenCalledWith("sam@example.com"),
+    );
+    const hosts = screen.getAllByLabelText("Server") as HTMLInputElement[];
+    expect(hosts[0].value).toBe("");
+    expect(hosts[1].value).toBe("");
+    expect(screen.queryByDisplayValue("imap.redirected.example")).toBeNull();
+    expect(screen.queryByDisplayValue("smtp.redirected.example")).toBeNull();
+    expect(addAccount).not.toHaveBeenCalled();
+  });
+
   it("copies the email address into IMAP and SMTP usernames", () => {
     render(<SetupWizard onComplete={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: /Other email/i }));

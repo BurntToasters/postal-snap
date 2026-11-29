@@ -15,10 +15,12 @@ fn protection_policy(state: &AppState) -> Result<security::ProtectionPolicy, Str
 #[tauri::command]
 pub async fn fetch_remote_image(
     url: String,
+    max_bytes: usize,
+    max_pixels: u64,
     state: State<'_, AppState>,
 ) -> CommandResult<security::RemoteImageResult> {
     let policy = protection_policy(&state)?;
-    command_result(security::fetch_public_image(&url, policy).await)
+    command_result(security::fetch_public_image(&url, policy, max_bytes, max_pixels).await)
 }
 
 const APPLE_APP_PASSWORD_GUIDE: &str = "https://support.apple.com/102654";

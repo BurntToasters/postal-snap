@@ -17,6 +17,7 @@ use crate::{
         ProviderKind, ServerConfig, TlsMode, ACCOUNT_COLORS,
     },
     oauth,
+    settings::SettingsStore,
 };
 
 #[tauri::command(async)]
@@ -194,22 +195,23 @@ pub async fn add_account(
         imap,
         smtp,
     };
+    let default_policy = state.settings.get()?.cache_policy;
+    let policy = request
+        .cache_policy
+        .clone()
+        .unwrap_or_else(|| default_policy.clone());
     credentials::store(&id, &password)?;
-    if let Err(error) = state.db.insert_account(&account) {
-        let _ = credentials::remove(&id);
+    if let Err(error) = state.db.insert_account_with_policy(&account, &policy) {
+        if credentials::remove(&id).is_err() {
+            return Err(
+                "Postal Snap could not safely remove the unsaved account credential.".into(),
+            );
+        }
         return Err(error.into());
     }
     if let Some(reference) = &request.certificate_reference {
         crate::bridge::consume(reference);
     }
-    let default_policy = state.settings.get()?.cache_policy;
-    let policy = request
-        .cache_policy
-        .clone()
-        .unwrap_or(default_policy.clone());
-    let _ = state
-        .db
-        .set_account_cache_policy(&id, &policy, &default_policy);
     refresh_mail_menu(&app, &state);
     // The account is already durably saved. A transient watcher setup failure
     // must not make setup look unsuccessful or roll back the account.
@@ -287,15 +289,14 @@ async fn save_oauth_account(
         imap,
         smtp,
     };
-    state.db.insert_account(&account)?;
+    let default_policy = state.settings.get()?.cache_policy;
+    state
+        .db
+        .insert_account_with_policy(&account, &default_policy)?;
     if let Err(error) = oauth::store_tokens(&id, &signed.tokens) {
         let _ = state.db.remove_account(&id);
         return Err(error);
     }
-    let default_policy = state.settings.get()?.cache_policy;
-    let _ = state
-        .db
-        .set_account_cache_policy(&id, &default_policy, &default_policy);
     refresh_mail_menu(app, state);
     if state.ensure_worker(id, app.clone()).is_err() {
         let _ = state.db.set_account_state(
@@ -442,44 +443,8 @@ fn erase_outcome(
 }
 
 /// Drop per-account UI entries. Best effort: a save failure never fails removal.
-fn prune_account_settings(state: &State<'_, AppState>, account_id: &str) {
-    let Ok(settings) = state.settings.get() else {
-        return;
-    };
-    if let Some(pruned) = settings_without_account(settings, account_id) {
-        let _ = state.settings.save(pruned);
-    }
-}
-
-/// Drop one account's remembered entries. `None` when nothing matched.
-/// Uses get() then save(): the store has no atomic read-modify-write.
-fn settings_without_account(mut settings: AppSettings, account_id: &str) -> Option<AppSettings> {
-    let before = settings.last_from_addresses.len()
-        + settings.mailbox_views.len()
-        + settings.pinned_mailboxes.len()
-        + settings.hidden_mailboxes.len()
-        + settings.collapsed_mailboxes.len();
-    settings
-        .last_from_addresses
-        .retain(|entry| entry.account_id != account_id);
-    settings
-        .mailbox_views
-        .retain(|entry| entry.account_id != account_id);
-    settings
-        .pinned_mailboxes
-        .retain(|entry| entry.account_id != account_id);
-    settings
-        .hidden_mailboxes
-        .retain(|entry| entry.account_id != account_id);
-    settings
-        .collapsed_mailboxes
-        .retain(|entry| entry.account_id != account_id);
-    let after = settings.last_from_addresses.len()
-        + settings.mailbox_views.len()
-        + settings.pinned_mailboxes.len()
-        + settings.hidden_mailboxes.len()
-        + settings.collapsed_mailboxes.len();
-    (before != after).then_some(settings)
+fn prune_account_settings(settings: &SettingsStore, account_id: &str) {
+    let _ = settings.remove_account_preferences(account_id);
 }
 
 async fn remove_single_account(
@@ -535,13 +500,14 @@ async fn remove_single_account(
     // Removal has committed; a count failure must not turn it into a reported
     // command failure. Disable mail actions rather than allowing commands with
     // unknown ownership.
-    prune_account_settings(state, account_id);
+    prune_account_settings(&state.settings, account_id);
     refresh_mail_menu(app, state);
     let cleanup_pending =
         attachment_dir.exists() && tokio::fs::remove_dir_all(attachment_dir).await.is_err();
     drop(guard);
     state.retire_actor(account_id);
     mail::pool::remove_account(account_id);
+    mail::remote_drafts::forget_account_cursors(account_id);
     Ok(AccountRemovalOutcome {
         cleanup_pending,
         disk_space_pending: false,
@@ -751,16 +717,25 @@ pub fn get_account_removal_impact(
 
 #[cfg(test)]
 mod settings_prune_tests {
-    use super::settings_without_account;
-    use crate::models::{AppSettings, LastFromAddress, MailboxView, PinnedMailbox};
+    use super::prune_account_settings;
+    use crate::{
+        db::Database,
+        models::{AppSettings, LastFromAddress, MailboxView, PinnedMailbox},
+        settings::SettingsStore,
+    };
 
     #[test]
-    fn removing_an_account_keeps_other_accounts_entries() {
-        // Ways this can fail: another account's entries are dropped, the removed
-        // account's entries survive, or an unchanged set reports a write.
+    fn account_cleanup_prunes_the_latest_settings_without_restoring_old_security_values() {
+        // Failure modes: another account's entries are dropped, the removed
+        // account's entries survive, or a stale snapshot undoes a newer setting.
         let gone = "00000000-0000-4000-8000-000000000001";
         let kept = "00000000-0000-4000-8000-000000000002";
-        let settings = AppSettings {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            SettingsStore::load(directory.path().join("settings.json"), &Database::memory())
+                .unwrap();
+        let old = AppSettings {
+            block_reported_threats: false,
             last_from_addresses: vec![
                 LastFromAddress {
                     account_id: gone.into(),
@@ -797,8 +772,20 @@ mod settings_prune_tests {
             }],
             ..AppSettings::default()
         };
+        store.save(old.clone()).unwrap();
+        let newer = AppSettings {
+            block_reported_threats: true,
+            theme: "dark".into(),
+            text_scale: 1.25,
+            ..old
+        };
+        store.save(newer).unwrap();
 
-        let pruned = settings_without_account(settings, gone).unwrap();
+        prune_account_settings(&store, gone);
+        let pruned = store.get().unwrap();
+        assert!(pruned.block_reported_threats);
+        assert_eq!(pruned.theme, "dark");
+        assert_eq!(pruned.text_scale, 1.25);
         assert_eq!(pruned.last_from_addresses.len(), 1);
         assert_eq!(pruned.last_from_addresses[0].account_id, kept);
         assert!(pruned.mailbox_views.is_empty());
@@ -806,7 +793,6 @@ mod settings_prune_tests {
         assert_eq!(pruned.pinned_mailboxes[0].mailbox_id, 2);
         assert!(pruned.hidden_mailboxes.is_empty());
         assert_eq!(pruned.collapsed_mailboxes.len(), 1);
-        assert!(settings_without_account(pruned, "missing-account").is_none());
     }
 }
 

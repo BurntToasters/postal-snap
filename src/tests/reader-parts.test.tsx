@@ -1,5 +1,11 @@
 import { createRef } from "react";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api";
 import { AttachmentPreviewDialog } from "../components/reader/attachmentList";
@@ -379,7 +385,11 @@ describe("reader utilities", () => {
       "text/html",
     );
     vi.spyOn(api, "readMessageInlineImage")
-      .mockResolvedValueOnce("data:image/png;base64,one")
+      .mockResolvedValueOnce({
+        dataUrl:
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        pixelCount: 1,
+      })
       .mockRejectedValueOnce(new Error("broken"));
     await hydrateInlineImages(document, "account-1", 1, [
       {
@@ -404,6 +414,214 @@ describe("reader utilities", () => {
     expect(images[0].hasAttribute("data-inline-cid")).toBe(false);
     expect(images[1].getAttribute("data-inline-cid")).toBe("two");
     expect(images[2].getAttribute("data-inline-cid")).toBe("missing");
+  });
+
+  it("reads a repeated CID once and reuses the bounded result", async () => {
+    const imageResult = {
+      dataUrl:
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      pixelCount: 1,
+    };
+    const document = new DOMParser().parseFromString(
+      '<img data-inline-cid="logo"><img data-inline-cid="cid:logo"><img data-inline-cid="&lt;logo&gt;">',
+      "text/html",
+    );
+    vi.spyOn(api, "readMessageInlineImage").mockResolvedValue(imageResult);
+
+    await hydrateInlineImages(document, "account-1", 1, [
+      {
+        id: "logo-part",
+        filename: "logo.png",
+        contentType: "image/png",
+        size: 1,
+        inline: true,
+        contentId: "<logo>",
+      },
+    ]);
+
+    expect(api.readMessageInlineImage).toHaveBeenCalledTimes(1);
+    expect(api.readMessageInlineImage).toHaveBeenCalledWith(
+      "account-1",
+      1,
+      "logo-part",
+    );
+    expect(
+      [...document.querySelectorAll("img")].map((image) => image.src),
+    ).toEqual(Array(3).fill(imageResult.dataUrl));
+  });
+
+  it("limits concurrent CID reads and stops queueing after selection changes", async () => {
+    const document = new DOMParser().parseFromString(
+      Array.from(
+        { length: 6 },
+        (_, index) => `<img data-inline-cid="cid-${index}">`,
+      ).join(""),
+      "text/html",
+    );
+    let current = true;
+    let active = 0;
+    let maximumActive = 0;
+    const finish: Array<() => void> = [];
+    vi.spyOn(api, "readMessageInlineImage").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          active += 1;
+          maximumActive = Math.max(maximumActive, active);
+          finish.push(() => {
+            active -= 1;
+            resolve({
+              dataUrl: "data:image/png;base64,AQ==",
+              pixelCount: 1,
+            });
+          });
+        }),
+    );
+    const hydration = hydrateInlineImages(
+      document,
+      "account-1",
+      1,
+      Array.from({ length: 6 }, (_, index) => ({
+        id: `part-${index}`,
+        filename: `${index}.png`,
+        contentType: "image/png",
+        size: 1,
+        inline: true,
+        contentId: `cid-${index}`,
+      })),
+      () => current,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(api.readMessageInlineImage).toHaveBeenCalledTimes(2);
+    expect(maximumActive).toBe(2);
+
+    current = false;
+    finish.shift()?.();
+    finish.shift()?.();
+    await hydration;
+    expect(api.readMessageInlineImage).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps CID placeholders when repeated output exceeds byte or pixel budgets", async () => {
+    const oversizedOutput = new DOMParser().parseFromString(
+      '<img data-inline-cid="large"><img data-inline-cid="large">',
+      "text/html",
+    );
+    const largeRead = vi.spyOn(api, "readMessageInlineImage");
+    await hydrateInlineImages(oversizedOutput, "account-1", 1, [
+      {
+        id: "large-part",
+        filename: "large.png",
+        contentType: "image/png",
+        size: 8 * 1024 * 1024,
+        inline: true,
+        contentId: "large",
+      },
+    ]);
+    expect(largeRead).not.toHaveBeenCalled();
+    expect(
+      [...oversizedOutput.querySelectorAll("img")].every(
+        (image) => image.dataset.inlineImageBudgetBlocked === "true",
+      ),
+    ).toBe(true);
+
+    const oversizedPixels = new DOMParser().parseFromString(
+      '<img data-inline-cid="wide">',
+      "text/html",
+    );
+    largeRead.mockResolvedValue({
+      dataUrl: "data:image/png;base64,AQ==",
+      pixelCount: 20_000_001,
+    });
+    await hydrateInlineImages(oversizedPixels, "account-1", 1, [
+      {
+        id: "wide-part",
+        filename: "wide.png",
+        contentType: "image/png",
+        size: 1,
+        inline: true,
+        contentId: "wide",
+      },
+    ]);
+    const image = oversizedPixels.querySelector("img");
+    expect(image?.hasAttribute("src")).toBe(false);
+    expect(image?.dataset.inlineImageBudgetBlocked).toBe("true");
+    expect(image?.getAttribute("data-inline-cid")).toBe("wide");
+  });
+
+  it("uses one two-slot CID gate across selections and drops stale queued reads", async () => {
+    const makeDocument = (prefix: string) =>
+      new DOMParser().parseFromString(
+        `<img data-inline-cid="${prefix}-0"><img data-inline-cid="${prefix}-1">`,
+        "text/html",
+      );
+    const makeAttachments = (prefix: string) =>
+      [0, 1].map((index) => ({
+        id: `${prefix}-part-${index}`,
+        filename: `${prefix}-${index}.png`,
+        contentType: "image/png",
+        size: 1,
+        inline: true,
+        contentId: `${prefix}-${index}`,
+      }));
+    let active = 0;
+    let maximumActive = 0;
+    const pending: Array<() => void> = [];
+    vi.spyOn(api, "readMessageInlineImage").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          active += 1;
+          maximumActive = Math.max(maximumActive, active);
+          pending.push(() => {
+            active -= 1;
+            resolve({
+              dataUrl: "data:image/png;base64,AQ==",
+              pixelCount: 1,
+            });
+          });
+        }),
+    );
+
+    const activeSelection = hydrateInlineImages(
+      makeDocument("active"),
+      "account-1",
+      1,
+      makeAttachments("active"),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(api.readMessageInlineImage).toHaveBeenCalledTimes(2);
+
+    let staleSelectionCurrent = true;
+    const staleSelection = hydrateInlineImages(
+      makeDocument("stale"),
+      "account-1",
+      2,
+      makeAttachments("stale"),
+      () => staleSelectionCurrent,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    const currentSelection = hydrateInlineImages(
+      makeDocument("current"),
+      "account-1",
+      3,
+      makeAttachments("current"),
+    );
+    staleSelectionCurrent = false;
+
+    pending.shift()?.();
+    pending.shift()?.();
+    await waitFor(() =>
+      expect(api.readMessageInlineImage).toHaveBeenCalledTimes(4),
+    );
+    expect(maximumActive).toBe(2);
+
+    pending.shift()?.();
+    pending.shift()?.();
+    await Promise.all([activeSelection, staleSelection, currentSelection]);
+    expect(api.readMessageInlineImage).toHaveBeenCalledTimes(4);
+    expect(maximumActive).toBe(2);
   });
 
   it("escapes headers, normalizes CIDs, and builds both print bodies", () => {

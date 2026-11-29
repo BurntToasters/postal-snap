@@ -402,13 +402,20 @@ export interface MboxExportResult {
   operationId?: string | null;
   exported: number;
   skipped: number;
+  /** False means no archive was saved because it could not be complete. */
+  committed: boolean;
 }
 
 export interface MboxImportResult {
   /** Absent when the open dialog was dismissed; nothing ran. */
   operationId?: string | null;
-  imported: number;
+  /** APPEND commands with a confirmed successful server response. */
+  confirmed: number;
   skipped: number;
+  /** APPEND commands whose server outcome could not be confirmed. */
+  uncertain: number;
+  cancelled: boolean;
+  partialFailure: boolean;
 }
 
 export interface MboxProgressEvent {
@@ -692,9 +699,19 @@ export interface CacheUsage {
   attachmentLeftovers?: boolean;
 }
 export type RemoteImageResult =
-  | { status: "loaded"; dataUrl: string }
+  | {
+      status: "loaded";
+      dataUrl: string;
+      byteCount: number;
+      pixelCount: number;
+    }
   | { status: "blocked" }
   | { status: "reportedThreat" };
+
+export interface InlineImageResult {
+  dataUrl: string;
+  pixelCount: number;
+}
 
 export interface ExternalLinkCheck {
   url: string;

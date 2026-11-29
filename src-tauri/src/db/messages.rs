@@ -837,6 +837,27 @@ impl Database {
         })
     }
 
+    /// Mailbox membership for a complete export. Unlike browsing, this keeps
+    /// snoozed messages and rows with queued moves so membership can be
+    /// compared with the current server UID set before export.
+    pub fn export_mailbox_messages(
+        &self,
+        mailbox_id: i64,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, String> {
+        let conn = self.read_conn()?;
+        let mut statement = conn
+            .prepare(&format!(
+                "{MESSAGE_SUMMARY_SELECT} WHERE m.mailbox_id=?1
+                 ORDER BY m.received_at ASC, m.uid ASC LIMIT ?2"
+            ))
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map(params![mailbox_id, limit.max(1)], map_message_summary)
+            .map_err(db_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+    }
+
     pub fn message_body_cached_by_uid(&self, mailbox_id: i64, uid: u32) -> Result<bool, String> {
         Ok(self
             .read_conn()?

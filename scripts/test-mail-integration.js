@@ -476,7 +476,7 @@ try {
     INBOX: [
       {
         uid: 1,
-        messageId: "<cached-inbox@example.test>",
+        messageId: "<INBOX@example.test>",
         subject: "Cached inbox fixture",
         body: "Synthetic inbox cache control",
       },
@@ -484,7 +484,7 @@ try {
     Archive: [
       {
         uid: 1,
-        messageId: "<cached-archive@example.test>",
+        messageId: "<Archive@example.test>",
         subject: "Cached archive fixture",
         body: "Synthetic archive cache control",
       },

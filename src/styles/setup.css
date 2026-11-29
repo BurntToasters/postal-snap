@@ -322,6 +322,23 @@
   word-break: break-word;
 }
 
+.srv-approval-label {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-height: var(--target-size);
+  line-height: 1.45;
+}
+
+.srv-approval-label input {
+  margin-top: var(--space-1);
+}
+
+.srv-manual-entry {
+  min-height: var(--target-size);
+  width: fit-content;
+}
+
 .connection-status {
   display: flex;
   align-items: flex-start;

@@ -20,7 +20,7 @@ export async function registerMockReading(page: Page): Promise<void> {
     const unsubscribeFor = (kind: string | null) => {
       if (kind === "oneClick")
         return {
-          oneClick: true,
+          oneClick: false,
           httpsUrl: "https://lists.example.test/u?id=42",
           httpsHost: "lists.example.test",
           mailto: null,
@@ -364,18 +364,10 @@ export async function registerMockReading(page: Page): Promise<void> {
         return result;
       },
       unsubscribe_one_click() {
-        // Rust re-reads the stored header; a message without one-click fails.
-        if (params.get("unsub") !== "oneClick")
-          throw mock.mockError(
-            "operationFailed",
-            "This message does not support one-click unsubscribe.",
-          );
-        if (params.has("unsubFail"))
-          throw mock.mockError(
-            "operationFailed",
-            "The sender's server did not accept the request.",
-          );
-        return undefined;
+        throw mock.mockError(
+          "operationFailed",
+          "This message does not support one-click unsubscribe.",
+        );
       },
       download_full_message(args: Record<string, unknown>) {
         fullDownloaded = true;
@@ -507,15 +499,30 @@ export async function registerMockReading(page: Page): Promise<void> {
           operationId,
           exported: box.totalCount - skipped,
           skipped,
+          committed: true,
         };
       },
       async import_mbox(args: Record<string, unknown>) {
         mailboxFor(args);
         if (params.has("mboxDismissed"))
-          return { operationId: null, imported: 0, skipped: 0 };
+          return {
+            operationId: null,
+            confirmed: 0,
+            skipped: 0,
+            uncertain: 0,
+            cancelled: false,
+            partialFailure: false,
+          };
         const operationId = "mbox-import-1";
-        await reportProgress(operationId, 3);
-        return { operationId, imported: 2, skipped: 1 };
+        const finished = await reportProgress(operationId, 3);
+        return {
+          operationId,
+          confirmed: finished ? 2 : 1,
+          skipped: 1,
+          uncertain: 0,
+          cancelled: !finished,
+          partialFailure: false,
+        };
       },
       cancel_mbox_operation() {
         mboxCancelled = true;

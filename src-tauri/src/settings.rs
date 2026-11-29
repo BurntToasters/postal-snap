@@ -107,6 +107,43 @@ impl SettingsStore {
             .write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.ensure_migrated()?;
+        self.save_locked(settings)
+    }
+
+    /// Save a user settings update after checking a protection downgrade
+    /// against the latest value while holding the write lock.
+    pub fn save_with_threat_confirmation(
+        &self,
+        settings: AppSettings,
+        confirm_token: Option<&str>,
+    ) -> Result<AppSettings, String> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.ensure_migrated()?;
+        let current = self.get()?;
+        require_threat_off_confirm(&current, &settings, confirm_token)?;
+        self.save_locked(settings)
+    }
+
+    /// Remove only one account's remembered UI entries from the latest
+    /// settings value. This avoids restoring unrelated values from a snapshot.
+    pub fn remove_account_preferences(&self, account_id: &str) -> Result<(), String> {
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.ensure_migrated()?;
+        let mut current = self.get()?;
+        if remove_account_preferences(&mut current, account_id) {
+            self.save_locked(current)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_migrated(&self) -> Result<(), String> {
         if *self
             .migration_pending
             .lock()
@@ -117,7 +154,7 @@ impl SettingsStore {
                     .to_string(),
             );
         }
-        self.save_locked(settings)
+        Ok(())
     }
 
     fn save_locked(&self, mut settings: AppSettings) -> Result<AppSettings, String> {
@@ -200,6 +237,35 @@ impl SettingsStore {
         let next = PortableSettings::default().apply_to(&current);
         self.save_locked(next)
     }
+}
+
+fn remove_account_preferences(settings: &mut AppSettings, account_id: &str) -> bool {
+    let before = settings.last_from_addresses.len()
+        + settings.mailbox_views.len()
+        + settings.pinned_mailboxes.len()
+        + settings.hidden_mailboxes.len()
+        + settings.collapsed_mailboxes.len();
+    settings
+        .last_from_addresses
+        .retain(|entry| entry.account_id != account_id);
+    settings
+        .mailbox_views
+        .retain(|entry| entry.account_id != account_id);
+    settings
+        .pinned_mailboxes
+        .retain(|entry| entry.account_id != account_id);
+    settings
+        .hidden_mailboxes
+        .retain(|entry| entry.account_id != account_id);
+    settings
+        .collapsed_mailboxes
+        .retain(|entry| entry.account_id != account_id);
+    let after = settings.last_from_addresses.len()
+        + settings.mailbox_views.len()
+        + settings.pinned_mailboxes.len()
+        + settings.hidden_mailboxes.len()
+        + settings.collapsed_mailboxes.len();
+    before != after
 }
 
 impl From<&AppSettings> for PortableSettings {
@@ -1576,6 +1642,38 @@ mod tests {
         assert!(require_threat_off_confirm(&on, &off, Some("nope")).is_err());
         assert!(require_threat_off_confirm(&on, &off, Some("CONFIRM")).is_ok());
         assert!(require_threat_off_confirm(&on, &on, None).is_ok());
+    }
+
+    #[test]
+    fn confirmed_save_checks_the_latest_threat_setting() {
+        // Failure modes: a stale client snapshot disables newly enabled
+        // protection without a token, or a real transition is rejected.
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            SettingsStore::load(directory.path().join("settings.json"), &Database::memory())
+                .unwrap();
+        let stale_off = AppSettings {
+            block_reported_threats: false,
+            ..AppSettings::default()
+        };
+        store.save(stale_off.clone()).unwrap();
+        let latest_on = AppSettings {
+            block_reported_threats: true,
+            theme: "dark".into(),
+            ..stale_off.clone()
+        };
+        store.save(latest_on).unwrap();
+
+        let rejected = store.save_with_threat_confirmation(stale_off.clone(), None);
+        assert!(rejected.is_err());
+        let latest = store.get().unwrap();
+        assert!(latest.block_reported_threats);
+        assert_eq!(latest.theme, "dark");
+
+        let confirmed = store
+            .save_with_threat_confirmation(stale_off, Some("CONFIRM"))
+            .unwrap();
+        assert!(!confirmed.block_reported_threats);
     }
 
     #[test]

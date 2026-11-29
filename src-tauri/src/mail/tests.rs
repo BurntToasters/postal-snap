@@ -16,6 +16,33 @@ use futures_util::TryStreamExt;
 use std::time::Duration;
 use tokio::sync::Notify;
 
+#[test]
+fn expunge_reconciliation_uses_authoritative_uids_without_a_saved_modseq() {
+    use super::qresync::VanishedPlan;
+    use super::sync::should_reconcile_expunges;
+
+    // Failure modes: CONDSTORE without a prior MODSEQ skips removal, a
+    // complete VANISHED result causes needless fallback, or a purged UID
+    // generation deletes rows from the new mailbox identity.
+    assert!(should_reconcile_expunges(true, false, None, None, true));
+    assert!(should_reconcile_expunges(
+        true,
+        false,
+        Some(10),
+        Some(&VanishedPlan::Fallback),
+        true
+    ));
+    assert!(!should_reconcile_expunges(
+        true,
+        false,
+        Some(10),
+        Some(&VanishedPlan::Apply(vec![2, 3])),
+        true
+    ));
+    assert!(!should_reconcile_expunges(true, false, None, None, false));
+    assert!(!should_reconcile_expunges(true, true, None, None, true));
+}
+
 // Failure scenarios for the populated recovery fixture:
 // - nested and modified-UTF-7 folder names disappear or are decoded incorrectly
 // - advertised UTF8=ACCEPT is enabled before quoted UTF-8 responses parse safely
@@ -1825,6 +1852,8 @@ async fn bridge_sync_refusals_preserve_cached_mail_integration() {
             let message = CachedMessage {
                 uid: 1,
                 internal_at: None,
+                // Keep the UID identity aligned with cachedMessages in the
+                // integration runner so the server can refresh this envelope.
                 message_id: Some(format!("<{name}@example.test>")),
                 subject: format!("Cached {name}"),
                 sender_name: "Fixture".into(),
@@ -3497,7 +3526,8 @@ async fn greenmail_protocol_integration_history() {
     assert_eq!(progress.envelopes_done, progress.envelopes_total);
     assert_eq!(progress.bodies_done, 401, "every parseable body");
 
-    // S2: messages expunged by another client disappear locally.
+    // S2: a lower EXISTS count only suspects expunges. UID SEARCH must remove
+    // absent cached UIDs even when CONDSTORE has no saved MODSEQ to compare.
     let mut other = connect_imap(&account.imap, password).await.unwrap();
     other.select("INBOX").await.unwrap();
     other

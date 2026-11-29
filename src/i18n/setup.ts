@@ -49,7 +49,14 @@ export const setup = {
   settingsFoundCompact: (name: string) => `Secure settings found for ${name}.`,
   reviewServerSettings: "Review or edit server settings",
   settingsNotFound:
-    "Postal Snap could not find secure settings. Enter the server settings manually.",
+    "Postal Snap could not verify secure server settings. Enter them manually.",
+  srvDiscoveryWarning: (domain: string) =>
+    `DNS suggested these mail servers for ${domain}. Review both exact hostnames. If you approve, your password will be sent to these servers.`,
+  srvApprovalLabel:
+    "I approve sending my password to these incoming and outgoing servers.",
+  srvApprovalRequired:
+    "Review and approve both server hosts before connecting.",
+  srvManualEntry: "Enter server settings manually",
   gmail2svHint:
     "Turn on 2-Step Verification on your Google Account, then create a 16-character App Password. Google Workspace accounts may need an administrator to allow App Passwords.",
   imapEnableHint:

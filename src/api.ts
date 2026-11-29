@@ -39,6 +39,7 @@ import type {
   BulkOutcome,
   RecipientSuggestion,
   ExternalLinkCheck,
+  InlineImageResult,
   LicenseCredits,
   RemoteImageResult,
   MessageChangeEvent,
@@ -687,8 +688,8 @@ export const api = {
     call<ComposeAttachment>("stage_pasted_image", { accountId, data }),
   attachDroppedFiles: (accountId: string) =>
     call<ComposeAttachment[]>("attach_dropped_files", { accountId }),
-  fetchRemoteImage: (url: string) =>
-    call<RemoteImageResult>("fetch_remote_image", { url }),
+  fetchRemoteImage: (url: string, maxBytes: number, maxPixels: number) =>
+    call<RemoteImageResult>("fetch_remote_image", { url, maxBytes, maxPixels }),
   inspectExternalUrl: (url: string) =>
     call<ExternalLinkCheck>("inspect_external_url", { url }),
   openExternalUrl: (url: string, openAnyway = false) =>
@@ -699,7 +700,7 @@ export const api = {
     messageId: number,
     attachmentId: string,
   ) =>
-    call<string>("read_message_inline_image", {
+    call<InlineImageResult>("read_message_inline_image", {
       accountId,
       messageId,
       attachmentId,

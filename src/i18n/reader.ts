@@ -155,6 +155,8 @@ export const reader = {
   threatImage: "Image from a reported potentially dangerous address",
   threatImages: (count: number) =>
     `${count} image${count === 1 ? "" : "s"} from a reported potentially dangerous address kept blocked.`,
+  imagePreviewLimit:
+    "Image skipped because this message reached its preview limit",
   retryImages: "Retry loading images",
   messageContent: "Message content",
   attachments: "Attachments",
@@ -237,6 +239,8 @@ export const reader = {
     "The sender decides whether and when to act on it. You may still get a few more messages.",
   unsubscribeFailed:
     "The unsubscribe request was not sent. Try again later, or use the sender's own unsubscribe page.",
+  unsubscribePageFailed:
+    "Postal Snap could not open the unsubscribe page. Try again later.",
   showOriginal: "Show original",
   originalTitle: "Original message",
   originalHeaders: "Headers",

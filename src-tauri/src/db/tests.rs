@@ -1024,6 +1024,34 @@ fn message(uid: u32, received_at: &str) -> CachedMessage {
     }
 }
 
+#[test]
+fn export_membership_includes_snoozed_and_pending_move_rows() {
+    let db = Database::memory();
+    let account = account();
+    let account_id = account.summary.id.clone();
+    db.insert_account(&account).unwrap();
+    let inbox = mailbox(&db, &account_id, "INBOX", &MailboxRole::Inbox);
+    let archive = mailbox(&db, &account_id, "Archive", &MailboxRole::Archive);
+    for uid in 1..=2 {
+        db.upsert_message(&account_id, inbox, &message(uid, "2026-08-18T12:00:00Z"))
+            .unwrap();
+    }
+    let snoozed = db.message_summary_by_uid(inbox, 1).unwrap().unwrap().id;
+    let moving = db.message_summary_by_uid(inbox, 2).unwrap().unwrap().id;
+    db.snooze_message(&account_id, snoozed, "2099-01-01T00:00:00+00:00")
+        .unwrap();
+    db.mark_pending_move(moving, archive).unwrap();
+
+    let exported = db.export_mailbox_messages(inbox, 10).unwrap();
+    let mut uids: Vec<_> = exported.iter().map(|item| item.uid).collect();
+    uids.sort_unstable();
+    assert_eq!(uids, vec![1, 2]);
+    assert!(db.mailbox_has_pending_transfer(&account_id, inbox).unwrap());
+    assert!(db
+        .mailbox_has_pending_transfer(&account_id, archive)
+        .unwrap());
+}
+
 fn draft(account_id: &str) -> ComposeDraft {
     ComposeDraft {
         body_format: crate::models::BodyFormat::Html,
@@ -3311,6 +3339,101 @@ fn clearing_downloads_preserves_envelopes_and_subject_search() {
         .len(),
         1
     );
+}
+
+#[test]
+fn account_download_clear_erases_body_derived_fields_for_all_cached_states() {
+    struct ClearedMessage {
+        preview: String,
+        calendar_json: Option<String>,
+        text_body: String,
+        html_body: Option<String>,
+        body_bytes: i64,
+        body_partial: i64,
+    }
+
+    let db = Database::memory();
+    let account = account();
+    let account_id = account.summary.id.clone();
+    let other_account_id = uuid::Uuid::new_v4().to_string();
+    let other_account = account_with_id(&other_account_id, "other@example.com");
+    db.insert_account(&account).unwrap();
+    db.insert_account(&other_account).unwrap();
+    let inbox = mailbox(&db, &account_id, "INBOX", &MailboxRole::Inbox);
+    let other_inbox = mailbox(&db, &other_account_id, "INBOX", &MailboxRole::Inbox);
+
+    for uid in 1..=3 {
+        db.upsert_message(&account_id, inbox, &message(uid, "2026-08-18T12:00:00Z"))
+            .unwrap();
+    }
+    db.upsert_message(
+        &other_account_id,
+        other_inbox,
+        &message(1, "2026-08-18T12:00:00Z"),
+    )
+    .unwrap();
+    let conn = db.conn().unwrap();
+    conn.execute(
+        "UPDATE messages SET preview='private preview',calendar_json='private invite' WHERE account_id=?1",
+        [&account_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE messages SET body_partial=1,body_bytes=0 WHERE account_id=?1 AND uid=2",
+        [&account_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE messages SET text_body='',html_body=NULL,raw_message=X'',body_partial=0,body_bytes=0 WHERE account_id=?1 AND uid=3",
+        [&account_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE messages SET preview='other preview',calendar_json='other invite' WHERE account_id=?1",
+        [&other_account_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    db.clear_account_downloads(&account_id).unwrap();
+
+    let conn = db.read_conn().unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT preview,calendar_json,text_body,html_body,body_bytes,body_partial FROM messages WHERE account_id=?1 ORDER BY uid",
+        )
+        .unwrap();
+    let cleared: Vec<ClearedMessage> = statement
+        .query_map([&account_id], |row| {
+            Ok(ClearedMessage {
+                preview: row.get(0)?,
+                calendar_json: row.get(1)?,
+                text_body: row.get(2)?,
+                html_body: row.get(3)?,
+                body_bytes: row.get(4)?,
+                body_partial: row.get(5)?,
+            })
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(cleared.len(), 3);
+    assert!(cleared.iter().all(|row| {
+        row.preview.is_empty()
+            && row.calendar_json.is_none()
+            && row.text_body.is_empty()
+            && row.html_body.is_none()
+            && row.body_bytes == 0
+            && row.body_partial == 0
+    }));
+    let other: (String, Option<String>) = conn
+        .query_row(
+            "SELECT preview,calendar_json FROM messages WHERE account_id=?1",
+            [&other_account_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(other, ("other preview".into(), Some("other invite".into())));
 }
 
 #[test]
@@ -6670,7 +6793,9 @@ fn remote_flags_reconcile_active_pending_destination_overlay() {
 fn cleared_and_removed_mail_is_not_left_on_disk() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("postal-snap.sqlite3");
-    let marker = "zq-private-body-marker";
+    let clear_terms = ["zqclearalpha", "qzclearbeta", "rxcleargamma"];
+    let removal_term = "zqremovedaccountindexterm";
+    let retained_term = "zqretainedaccountindexterm";
     let on_disk = |needle: &str| {
         ["postal-snap.sqlite3", "postal-snap.sqlite3-wal"]
             .iter()
@@ -6684,22 +6809,129 @@ fn cleared_and_removed_mail_is_not_left_on_disk() {
     let db = Database::open(&path).unwrap();
     let account = account();
     db.insert_account(&account).unwrap();
+    let other_id = uuid::Uuid::new_v4().to_string();
+    let other_account = account_with_id(&other_id, "other@example.com");
+    db.insert_account(&other_account).unwrap();
     let inbox = mailbox(&db, &account.summary.id, "INBOX", &MailboxRole::Inbox);
+    let other_inbox = mailbox(&db, &other_id, "INBOX", &MailboxRole::Inbox);
     let mut cached = message(1, "2026-08-18T12:00:00Z");
-    cached.text_body = marker.repeat(400);
-    cached.raw_message = marker.repeat(400).into_bytes();
+    cached.subject = removal_term.into();
+    cached.text_body = clear_terms.join(" ").repeat(100);
+    cached.raw_message = cached.text_body.as_bytes().to_vec();
     db.upsert_message(&account.summary.id, inbox, &cached)
         .unwrap();
-    assert!(on_disk(marker));
+    let mut retained = message(1, "2026-08-18T12:00:00Z");
+    retained.subject = retained_term.into();
+    db.upsert_message(&other_id, other_inbox, &retained)
+        .unwrap();
+    assert!(clear_terms.iter().all(|term| on_disk(term)));
+    assert!(on_disk(removal_term));
 
     db.clear_downloaded_mail().unwrap();
     db.compact().unwrap();
-    assert!(!on_disk(marker));
+    assert!(clear_terms.iter().all(|term| !on_disk(term)));
+    assert!(on_disk(removal_term));
     assert_eq!(db.list_messages(inbox, None, 10).unwrap().items.len(), 1);
 
     db.remove_account(&account.summary.id).unwrap();
     db.compact().unwrap();
-    assert!(!on_disk("Family picnic"));
+    assert!(!on_disk(removal_term));
+    let conn = db.conn().unwrap();
+    let retained_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM message_fts WHERE message_fts MATCH ?1",
+            [retained_term],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained_rows, 1);
+}
+
+#[test]
+fn opening_a_legacy_database_rebuilds_old_fts_segments_with_secure_delete() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("legacy-mail.sqlite3");
+    let stale_term = "zqlegacyftsneedle";
+    let retained_term = "zqlegacyretainedneedle";
+    let on_disk = |needle: &str| {
+        ["legacy-mail.sqlite3", "legacy-mail.sqlite3-wal"]
+            .iter()
+            .filter_map(|name| std::fs::read(directory.path().join(name)).ok())
+            .any(|bytes| {
+                bytes
+                    .windows(needle.len())
+                    .any(|window| window == needle.as_bytes())
+            })
+    };
+
+    let mut legacy = Connection::open(&path).unwrap();
+    migrate_schema_to_version_for_test(&mut legacy, CURRENT_SCHEMA_VERSION - 1).unwrap();
+    legacy.pragma_update(None, "foreign_keys", "ON").unwrap();
+    legacy
+        .execute(
+            "INSERT INTO accounts(id,provider,email,display_name,imap_host,imap_port,imap_tls,imap_username,smtp_host,smtp_port,smtp_tls,smtp_username)
+             VALUES('legacy-account','manual','legacy@example.test','Legacy','imap.example.test',993,'tls','legacy@example.test','smtp.example.test',465,'tls','legacy@example.test')",
+            [],
+        )
+        .unwrap();
+    legacy
+        .execute(
+            "INSERT INTO mailboxes(id,account_id,name,display_name,role) VALUES(1,'legacy-account','INBOX','INBOX','inbox')",
+            [],
+        )
+        .unwrap();
+    let stale_id = legacy
+        .query_row(
+            "INSERT INTO messages(account_id,mailbox_id,uid,received_at) VALUES('legacy-account',1,1,'2026-08-18T12:00:00Z') RETURNING id",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    legacy
+        .execute(
+            "INSERT INTO message_fts(rowid,subject,sender,recipients,body) VALUES(?1,'','','',?2)",
+            params![stale_id, stale_term],
+        )
+        .unwrap();
+    legacy
+        .execute("UPDATE message_fts SET body='' WHERE rowid=?1", [stale_id])
+        .unwrap();
+    let retained_id = legacy
+        .query_row(
+            "INSERT INTO messages(account_id,mailbox_id,uid,received_at,subject) VALUES('legacy-account',1,2,'2026-08-18T13:00:00Z',?1) RETURNING id",
+            [retained_term],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    legacy
+        .execute(
+            "INSERT INTO message_fts(rowid,subject,sender,recipients,body) VALUES(?1,?2,'','','')",
+            params![retained_id, retained_term],
+        )
+        .unwrap();
+    drop(legacy);
+    assert!(on_disk(stale_term));
+
+    let db = Database::open(&path).unwrap();
+    db.compact().unwrap();
+    assert!(!on_disk(stale_term));
+    let conn = db.conn().unwrap();
+    let secure_delete: i64 = conn
+        .query_row(
+            "SELECT v FROM message_fts_config WHERE k='secure-delete'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(secure_delete, 1);
+    let retained_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM message_fts WHERE message_fts MATCH ?1",
+            [retained_term],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained_rows, 1);
 }
 
 // Failure modes for the parse quarantine:

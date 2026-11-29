@@ -57,12 +57,16 @@ export async function registerMockRemoteSecurity(page: Page): Promise<void> {
             status: "loaded",
             dataUrl:
               "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+            byteCount: 28,
+            pixelCount: 1,
           };
         if (location.search.includes("imageFailed"))
           throw mock.mockError("operationFailed", "Image unavailable.");
         return {
           status: "loaded",
           dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+          byteCount: 8,
+          pixelCount: 1,
         };
       },
       inspect_external_url(args: Record<string, unknown>) {
@@ -76,6 +80,15 @@ export async function registerMockRemoteSecurity(page: Page): Promise<void> {
       open_external_url(args: Record<string, unknown>) {
         const parsed = inspectExternalUrl(String(args.url));
         const reportedThreat = location.search.includes("threatLink");
+        if (
+          location.search.includes("unsubFail") &&
+          parsed.hostname === "lists.example.test"
+        ) {
+          throw mock.mockError(
+            "operationFailed",
+            "The unsubscribe page could not be opened.",
+          );
+        }
         if (reportedThreat && args.openAnyway !== true) {
           throw new Error(
             "That address was reported as potentially dangerous. Confirm again if you still want to open it.",
@@ -89,7 +102,7 @@ export async function registerMockRemoteSecurity(page: Page): Promise<void> {
       },
       read_message_inline_image() {
         state.inlineReads += 1;
-        return "data:image/png;base64,iVBORw0KGgo=";
+        return { dataUrl: "data:image/png;base64,iVBORw0KGgo=", pixelCount: 1 };
       },
       show_native_confirm(args: Record<string, unknown>) {
         return window.confirm(
