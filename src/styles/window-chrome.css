@@ -108,6 +108,12 @@ html[data-platform="macos"] .sidebar-titlebar-drag {
   height: var(--toolbar-height);
 }
 
+/* Windows has no traffic lights: keep only a thin drag edge. */
+html[data-platform="windows"] .sidebar-titlebar-drag {
+  height: var(--folder-pane-padding);
+  margin-bottom: 0;
+}
+
 html[data-platform="macos"][data-window-fullscreen="true"] .folder-pane {
   padding-top: var(--mac-fullscreen-folder-pad-top);
 }

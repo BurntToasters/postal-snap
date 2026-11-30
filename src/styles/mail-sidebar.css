@@ -185,10 +185,17 @@
   justify-content: flex-start;
   text-align: left;
   margin: 0 0 var(--space-1);
-  padding-inline: var(--space-2);
-  gap: var(--space-2);
+  padding-inline: calc(var(--space-2) - 1px);
+  gap: var(--space-1);
   border-color: transparent;
   background: transparent;
+}
+
+/* Icon column matches the folder grid's 1.25rem track. */
+.folder-pane .add-account-button svg {
+  width: var(--folder-icon-size);
+  height: var(--folder-icon-size);
+  margin-inline-end: calc(1.25rem - var(--folder-icon-size));
 }
 
 .mailbox-find {
@@ -233,10 +240,10 @@
 
 .sidebar-section-heading {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-2);
+  gap: 0 var(--space-2);
   margin: var(--sidebar-section-gap);
 }
 
@@ -253,6 +260,7 @@
 
 .sidebar-section-heading > .unread-folders-toggle {
   flex: 0 0 auto;
+  margin-inline-start: auto;
 }
 
 .sidebar-section-toggle {

@@ -677,9 +677,9 @@ export function ContextMenuHost() {
     const node = menuRef.current;
     if (!node || !menu) return;
     const pad = 8;
-    // Measure at natural height: below the pointer, else above, else the
-    // whole viewport, so the menu scrolls only when it cannot fit.
-    node.style.maxHeight = "";
+    // Measure at natural height: below the pointer, else above, else shifted
+    // up within the viewport, so the menu scrolls only when it cannot fit.
+    node.style.maxHeight = "none";
     const rect = node.getBoundingClientRect();
     const belowRoom = window.innerHeight - pad - menu.y;
     const aboveRoom = menu.y - pad;
@@ -692,7 +692,7 @@ export function ContextMenuHost() {
       top = menu.y - rect.height;
       room = aboveRoom;
     } else {
-      top = pad;
+      top = Math.max(pad, window.innerHeight - pad - rect.height);
       room = window.innerHeight - pad * 2;
     }
     let left = menu.x;

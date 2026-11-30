@@ -186,6 +186,9 @@ export interface ChordOptions {
   mod?: boolean;
 }
 
+// Glyph keys that read as words off macOS.
+const NON_MAC_KEY_NAMES = new Map([["⌫", "Backspace"]]);
+
 export function formatChord(key: string, options?: ChordOptions): string {
   const isMac = document.documentElement.dataset.platform === "macos";
   const useMod = options?.mod !== false;
@@ -199,7 +202,7 @@ export function formatChord(key: string, options?: ChordOptions): string {
   if (useMod) parts.push("Ctrl");
   if (options?.alt) parts.push("Alt");
   if (options?.shift) parts.push("Shift");
-  parts.push(key);
+  parts.push(NON_MAC_KEY_NAMES.get(key) ?? key);
   return parts.join("+");
 }
 

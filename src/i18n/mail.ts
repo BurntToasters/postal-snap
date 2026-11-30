@@ -169,6 +169,7 @@ export const mail = {
   addAccount: "Add account",
   mailboxes: "Mailboxes",
   unreadFolders: "Unread folders",
+  unreadFoldersShort: "Unread",
   pinnedFolders: "Pinned",
   hiddenFolders: "Hidden",
   findMailbox: "Find a mailbox",
