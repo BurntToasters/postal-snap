@@ -156,43 +156,56 @@ async fn run_worker_process(
         .map_err(|_| PDF_UNAVAILABLE.to_string())?;
     command.kill_on_drop(true);
     let mut child = command.spawn().map_err(|_| PDF_UNAVAILABLE.to_string())?;
+    #[cfg(target_os = "macos")]
+    let pid = child.id().ok_or_else(|| PDF_UNAVAILABLE.to_string())?;
     let result = tokio::time::timeout_at(deadline, async {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| PDF_UNAVAILABLE.to_string())?;
-        stdin
-            .write_all(&bytes)
-            .await
-            .map_err(|_| PDF_UNAVAILABLE.to_string())?;
-        drop(stdin);
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| PDF_UNAVAILABLE.to_string())?;
-        let mut output = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            let count = stdout
-                .read(&mut chunk)
+        let exchange = async {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| PDF_UNAVAILABLE.to_string())?;
+            stdin
+                .write_all(&bytes)
                 .await
                 .map_err(|_| PDF_UNAVAILABLE.to_string())?;
-            if count == 0 {
-                break;
+            drop(stdin);
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| PDF_UNAVAILABLE.to_string())?;
+            let mut output = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let count = stdout
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|_| PDF_UNAVAILABLE.to_string())?;
+                if count == 0 {
+                    break;
+                }
+                if output.len().saturating_add(count) > MAX_WORKER_OUTPUT_BYTES {
+                    return Err(PDF_UNAVAILABLE.to_string());
+                }
+                output.extend_from_slice(&chunk[..count]);
             }
-            if output.len().saturating_add(count) > MAX_WORKER_OUTPUT_BYTES {
+            let status = child
+                .wait()
+                .await
+                .map_err(|_| PDF_UNAVAILABLE.to_string())?;
+            if !status.success() {
                 return Err(PDF_UNAVAILABLE.to_string());
             }
-            output.extend_from_slice(&chunk[..count]);
+            Ok(output)
+        };
+        #[cfg(target_os = "macos")]
+        {
+            tokio::select! {
+                result = exchange => result,
+                _ = worker_limits::monitor_memory(pid) => Err(PDF_UNAVAILABLE.to_string()),
+            }
         }
-        let status = child
-            .wait()
-            .await
-            .map_err(|_| PDF_UNAVAILABLE.to_string())?;
-        if !status.success() {
-            return Err(PDF_UNAVAILABLE.to_string());
-        }
-        Ok(output)
+        #[cfg(not(target_os = "macos"))]
+        exchange.await
     })
     .await;
     match result {
@@ -217,6 +230,7 @@ pub(crate) fn guard<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, St
 #[allow(unsafe_code)]
 mod worker_limits {
     pub(super) fn install() -> Result<(), ()> {
+        #[cfg(not(target_os = "macos"))]
         let address_space = libc::rlimit {
             rlim_cur: 512 * 1024 * 1024,
             rlim_max: 512 * 1024 * 1024,
@@ -226,9 +240,40 @@ mod worker_limits {
             rlim_max: 10,
         };
         // The short-lived child alone receives these limits.
-        let memory_ok = unsafe { libc::setrlimit(libc::RLIMIT_AS, &address_space) } == 0;
+        #[cfg(not(target_os = "macos"))]
+        if unsafe { libc::setrlimit(libc::RLIMIT_AS, &address_space) } != 0 {
+            return Err(());
+        }
         let cpu_ok = unsafe { libc::setrlimit(libc::RLIMIT_CPU, &cpu_time) } == 0;
-        (memory_ok && cpu_ok).then_some(()).ok_or(())
+        cpu_ok.then_some(()).ok_or(())
+    }
+
+    /// Darwin rejects RLIMIT_AS; the parent enforces a sampled footprint cap.
+    #[cfg(target_os = "macos")]
+    pub(super) async fn monitor_memory(pid: u32) {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(10));
+        loop {
+            tick.tick().await;
+            let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+            let result = unsafe {
+                libc::proc_pid_rusage(
+                    pid as libc::pid_t,
+                    libc::RUSAGE_INFO_V2,
+                    usage.as_mut_ptr().cast(),
+                )
+            };
+            if result != 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    std::future::pending::<()>().await;
+                }
+                // An unreadable live child cannot be monitored safely.
+                return;
+            }
+            let usage = unsafe { usage.assume_init() };
+            if usage.ri_phys_footprint.max(usage.ri_resident_size) > 512 * 1024 * 1024 {
+                return;
+            }
+        }
     }
 }
 
@@ -603,12 +648,69 @@ mod tests {
 
     #[test]
     fn pdf_worker_child_fixture() {
+        if std::env::var("POSTAL_SNAP_PDF_TEST_CHILD").as_deref() == Ok("production") {
+            std::process::exit(worker_main());
+        }
+        #[cfg(target_os = "macos")]
+        if std::env::var("POSTAL_SNAP_PDF_TEST_CHILD").as_deref() == Ok("memory") {
+            let bytes = vec![0xA5u8; 600 * 1024 * 1024];
+            std::hint::black_box(&bytes);
+            std::thread::sleep(Duration::from_secs(5));
+        }
         if matches!(
             std::env::var("POSTAL_SNAP_PDF_TEST_CHILD").as_deref(),
             Ok("slow")
         ) {
             std::thread::sleep(Duration::from_secs(5));
         }
+    }
+
+    // Failure modes: real worker limits reject every PDF on macOS; an RSS
+    // overrun or deadline leaves a live child or holds the only worker slot.
+    #[tokio::test]
+    async fn audit_real_pdf_worker_renders_with_production_limits() {
+        let slots = Semaphore::const_new(1);
+        let output = run_worker_process(
+            test_worker_command("production"),
+            build_pdf(&[(120, 80)]),
+            Instant::now() + PREVIEW_TIMEOUT,
+            &slots,
+        )
+        .await
+        .expect("production worker must accept a valid PDF");
+        let marker = b"{\"rendered\":";
+        let start = output
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap();
+        let response: WorkerResponse = serde_json::from_slice(&output[start..]).unwrap();
+        let rendered = response.rendered.unwrap();
+        assert_eq!(rendered.page_count, 1);
+        assert_eq!(
+            detect_image_mime(&decode_page(&rendered.pages[0])),
+            Some("image/png")
+        );
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn audit_mac_pdf_worker_memory_overrun_is_killed_and_reaped() {
+        let slots = Semaphore::const_new(1);
+        let started = Instant::now();
+        let result = run_worker_process(
+            test_worker_command("memory"),
+            Vec::new(),
+            Instant::now() + Duration::from_secs(3),
+            &slots,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "memory cap must fire before the deadline"
+        );
+        assert_eq!(slots.available_permits(), 1);
     }
 
     #[test]

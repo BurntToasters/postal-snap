@@ -205,6 +205,8 @@ impl Drop for AtomicFileStage {
 /// Create and secure a sibling stage before returning it to any writer.
 pub(crate) fn create_private_stage(destination: &Path) -> io::Result<AtomicFileStage> {
     let parent = parent_or_dot(destination);
+    #[cfg(windows)]
+    let security = windows_stage_security::PrivateDescriptor::new()?;
     if destination.file_name().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -213,26 +215,22 @@ pub(crate) fn create_private_stage(destination: &Path) -> io::Result<AtomicFileS
     }
     for _ in 0..16 {
         let path = parent.join(format!(".postal-snap-{}.partial", uuid::Uuid::new_v4()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).read(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
+        #[cfg(not(windows))]
+        let opened = {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).read(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            options.open(&path)
+        };
         #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows::Win32::Storage::FileSystem::{
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            };
-            options
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
-        }
-        match options.open(&path) {
+        let opened = windows_stage_security::create(&path, &security);
+        match opened {
             Ok(file) => {
                 if let Err(error) = prepare_stage_before_write(&file) {
                     if verify_stage_unchanged(&path, &file).is_ok() {
@@ -366,7 +364,50 @@ fn commit_stage(
         // opened for the write and security rights used by ReplaceFileW.
         drop(stage.file.take());
     }
-    atomic_rename(&stage.path, destination, existing)
+    let result = atomic_rename(&stage.path, destination, existing);
+    #[cfg(unix)]
+    if !existing
+        && result.as_ref().is_err_and(|error| {
+            error.kind() == io::ErrorKind::Unsupported || error.raw_os_error() == Some(libc::ENOSYS)
+        })
+    {
+        return commit_new_file_without_rename(stage, destination);
+    }
+    result
+}
+
+/// Non-atomic fallback only for new files on volumes without exclusive rename.
+#[cfg(unix)]
+fn commit_new_file_without_rename(stage: &AtomicFileStage, destination: &Path) -> io::Result<()> {
+    use std::{
+        io::{Seek, SeekFrom, Write},
+        os::unix::fs::OpenOptionsExt,
+    };
+    let mut source = stage.file().try_clone()?;
+    source.seek(SeekFrom::Start(0))?;
+    let mut created = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(destination)?;
+    let result = (|| {
+        io::copy(&mut source, &mut created)?;
+        created.flush()?;
+        created.sync_all()?;
+        if !same_open_file(destination, &created)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination changed during save",
+            ));
+        }
+        Ok(())
+    })();
+    if result.is_err() && same_open_file(destination, &created).unwrap_or(false) {
+        let _ = std::fs::remove_file(destination);
+    }
+    result
 }
 
 fn verify_stage_unchanged(path: &Path, stage_file: &std::fs::File) -> io::Result<()> {
@@ -557,7 +598,10 @@ mod linux_file_metadata {
         let size = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) };
         if size < 0 {
             let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ENODATA) {
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENODATA) | Some(libc::ENOTSUP)
+            ) {
                 return Ok(None);
             }
             return Err(error);
@@ -625,7 +669,10 @@ mod linux_file_metadata {
                 let result = unsafe { libc::fremovexattr(fd, name.as_ptr()) };
                 if result != 0 {
                     let error = io::Error::last_os_error();
-                    if error.raw_os_error() != Some(libc::ENODATA) {
+                    if !matches!(
+                        error.raw_os_error(),
+                        Some(libc::ENODATA) | Some(libc::ENOTSUP)
+                    ) {
                         return Err(error);
                     }
                 }
@@ -697,7 +744,10 @@ mod macos_file_metadata {
         let raw_acl = unsafe { acl_get_fd_np(original.as_raw_fd(), ACL_TYPE_EXTENDED) };
         if raw_acl.is_null() {
             let error = io::Error::last_os_error();
-            if matches!(error.raw_os_error(), Some(0) | Some(libc::ENOENT)) {
+            if matches!(
+                error.raw_os_error(),
+                Some(0) | Some(libc::ENOENT) | Some(libc::ENOTSUP)
+            ) {
                 remove_extended_acl_if_present(stage)?;
                 return Ok(false);
             }
@@ -715,6 +765,9 @@ mod macos_file_metadata {
     }
 
     pub(super) fn remove_extended_acl_if_present(stage: &File) -> io::Result<()> {
+        if !has_extended_acl(stage)? {
+            return Ok(());
+        }
         // Apple documents FILESEC_ACL with the remove sentinel as the supported
         // way to clear an ACL. acl_delete_fd_np always returns ENOTSUP there.
         let filesec = unsafe { filesec_init() };
@@ -752,7 +805,10 @@ mod macos_file_metadata {
         let raw_acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
         if raw_acl.is_null() {
             let error = io::Error::last_os_error();
-            return if matches!(error.raw_os_error(), Some(0) | Some(libc::ENOENT)) {
+            return if matches!(
+                error.raw_os_error(),
+                Some(0) | Some(libc::ENOENT) | Some(libc::ENOTSUP)
+            ) {
                 Ok(false)
             } else {
                 Err(error)
@@ -771,14 +827,123 @@ fn atomic_rename(stage: &Path, destination: &Path, existing: bool) -> io::Result
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
 fn atomic_rename(stage: &Path, destination: &Path, existing: bool) -> io::Result<()> {
     if existing {
         std::fs::rename(stage, destination)
     } else {
-        // `rename` can replace a destination that appears after our final
-        // check. A same-directory hard link atomically refuses that case.
-        std::fs::hard_link(stage, destination)?;
-        std::fs::remove_file(stage)
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let source = CString::new(stage.as_os_str().as_bytes())?;
+        let target = CString::new(destination.as_os_str().as_bytes())?;
+        #[cfg(target_os = "macos")]
+        let result = unsafe {
+            libc::renameatx_np(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                target.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                target.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "exclusive rename is unavailable",
+        ));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_stage_security {
+    use std::{
+        fs::File,
+        io,
+        os::windows::{ffi::OsStrExt, io::FromRawHandle},
+        path::Path,
+    };
+    use windows::{
+        core::{w, PCWSTR},
+        Win32::{
+            Foundation::{LocalFree, GENERIC_READ, GENERIC_WRITE, HLOCAL},
+            Security::{
+                Authorization::{
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                },
+                PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+            },
+            Storage::FileSystem::{
+                CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            },
+        },
+    };
+
+    pub(super) struct PrivateDescriptor {
+        attributes: SECURITY_ATTRIBUTES,
+    }
+
+    impl PrivateDescriptor {
+        pub(super) fn new() -> io::Result<Self> {
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            // Protected DACL: owner and SYSTEM only, even in a shared directory.
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    w!("D:P(A;;FA;;;OW)(A;;FA;;;SY)"),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    None,
+                )?;
+            }
+            Ok(Self {
+                attributes: SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: descriptor.0,
+                    bInheritHandle: false.into(),
+                },
+            })
+        }
+    }
+
+    impl Drop for PrivateDescriptor {
+        fn drop(&mut self) {
+            unsafe {
+                LocalFree(Some(HLOCAL(self.attributes.lpSecurityDescriptor)));
+            }
+        }
+    }
+
+    pub(super) fn create(path: &Path, descriptor: &PrivateDescriptor) -> io::Result<File> {
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // Set security at creation, before another process can open the stage.
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(path.as_ptr()),
+                (GENERIC_READ | GENERIC_WRITE).0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                Some(&descriptor.attributes),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }?;
+        Ok(unsafe { File::from_raw_handle(handle.0) })
     }
 }
 
@@ -1198,6 +1363,110 @@ mod tests {
 
         assert_eq!(std::fs::read(&destination).unwrap(), b"complete archive");
         assert!(!stage_path.exists());
+    }
+
+    // Failure modes: absent-file commit depends on hard links; a destination
+    // appearing during the write gets overwritten.
+    #[test]
+    fn audit_new_file_commit_preserves_racing_destinations() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.eml");
+        atomic_replace_file(&path, AtomicFilePolicy::PreserveExisting, |file| {
+            file.write_all(b"mail")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"mail");
+        let next = dir.path().join("racing.eml");
+        let result = atomic_replace_file(&next, AtomicFilePolicy::PreserveExisting, |file| {
+            file.write_all(b"mail")?;
+            std::fs::write(&next, b"other")
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(next).unwrap(), b"other");
+        #[cfg(unix)]
+        {
+            // Unsupported filesystems reserve with create_new, never overwrite.
+            let mut stage = create_private_stage(&dir.path().join("fallback.eml")).unwrap();
+            stage.file_mut().write_all(b"complete fallback").unwrap();
+            let fallback = dir.path().join("fallback.eml");
+            super::commit_new_file_without_rename(&stage, &fallback).unwrap();
+            assert_eq!(std::fs::read(&fallback).unwrap(), b"complete fallback");
+            assert!(super::commit_new_file_without_rename(&stage, &fallback).is_err());
+            assert_eq!(std::fs::read(fallback).unwrap(), b"complete fallback");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires a writable exFAT volume in POSTAL_SNAP_EXFAT_TEST_DIR"]
+    fn audit_exfat_new_file_save_without_hard_links() {
+        use std::io::Write as _;
+        let root = std::env::var("POSTAL_SNAP_EXFAT_TEST_DIR").unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"probe").unwrap();
+        assert!(std::fs::hard_link(&source, dir.path().join("link")).is_err());
+        let path = dir.path().join("mail.eml");
+        atomic_replace_file(&path, AtomicFilePolicy::PreserveExisting, |file| {
+            file.write_all(b"mail")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"mail");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn audit_windows_stage_dacl_is_private_before_any_mail_is_written() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::core::PWSTR;
+        use windows::Win32::{
+            Foundation::{LocalFree, HANDLE, HLOCAL},
+            Security::{
+                Authorization::{
+                    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo,
+                    SDDL_REVISION_1, SE_FILE_OBJECT,
+                },
+                DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.mbox");
+        let stage = create_private_stage(&path).unwrap();
+        unsafe {
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            GetSecurityInfo(
+                HANDLE(stage.file().as_raw_handle()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            )
+            .ok()
+            .unwrap();
+            let mut text = PWSTR::null();
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                None,
+            )
+            .unwrap();
+            let sddl = text.to_string().unwrap();
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            LocalFree(Some(HLOCAL(descriptor.0)));
+            assert!(sddl.starts_with("D:P"), "DACL must be protected");
+            assert!(sddl.contains(";;;OW)"), "owner access required");
+            assert!(
+                !sddl.contains(";;;WD)") && !sddl.contains(";;;BU)") && !sddl.contains(";;;AU)"),
+                "no broad read access"
+            );
+        }
     }
 
     #[cfg(unix)]

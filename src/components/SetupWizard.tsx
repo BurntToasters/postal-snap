@@ -58,7 +58,9 @@ function emailDomain(address: string) {
 }
 
 function normalizedDomain(address: string) {
-  return emailDomain(address).replace(/\.$/, "");
+  return (
+    address.includes("@") ? emailDomain(address) : address.trim().toLowerCase()
+  ).replace(/\.$/, "");
 }
 
 function serverPairKey(domain: string, imap: ServerConfig, smtp: ServerConfig) {

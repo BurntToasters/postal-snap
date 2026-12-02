@@ -6865,7 +6865,7 @@ fn opening_a_legacy_database_rebuilds_old_fts_segments_with_secure_delete() {
     };
 
     let mut legacy = Connection::open(&path).unwrap();
-    migrate_schema_to_version_for_test(&mut legacy, CURRENT_SCHEMA_VERSION - 1).unwrap();
+    migrate_schema_to_version_for_test(&mut legacy, 47).unwrap();
     legacy.pragma_update(None, "foreign_keys", "ON").unwrap();
     legacy
         .execute(

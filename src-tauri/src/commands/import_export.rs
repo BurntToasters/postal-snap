@@ -513,7 +513,7 @@ pub async fn import_mbox(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> CommandResult<MboxImportResult> {
-    state.db.account(&account_id)?;
+    let account = state.db.account(&account_id)?;
     let (owner, mailbox_name) = state.db.mailbox(mailbox_id)?;
     if owner != account_id {
         return Err("That mailbox does not belong to this account.".into());
@@ -536,8 +536,16 @@ pub async fn import_mbox(
     .map_err(|_| "Could not open the selected file.".to_string())?
     .map_err(|error| error.to_string())?;
     let operation = Operation::start();
-    let counts =
-        import_messages(&app, &state, &account_id, &mailbox_name, file, &operation).await?;
+    let counts = import_messages(
+        &app,
+        &state,
+        &account,
+        mailbox_id,
+        &mailbox_name,
+        file,
+        &operation,
+    )
+    .await?;
     // Imported batches stay on the server; wake a sync so they appear.
     let _ = state.request(&account_id, wake::SYNC);
     Ok(counts.result(Some(operation.id.clone())))
@@ -637,12 +645,28 @@ fn send_batch(sender: &mpsc::Sender<Batch>, batch: Batch) -> Result<(), String> 
         .map_err(|_| "Import stopped.".to_string())
 }
 
-/// APPENDs batches under the account lock, one lock hold per batch so user
-/// actions can run between batches. Partial outcomes retain all known counts.
+/// Check the pre-picker destination after acquiring each batch lock.
+pub(crate) fn validate_import_target(
+    db: &crate::db::Database,
+    account: &crate::models::AccountRecord,
+    mailbox_id: i64,
+    mailbox_name: &str,
+) -> Result<(), String> {
+    super::sync::validate_connection_identity(db, &account.summary.id, account)?;
+    let (owner, current_name) = db.mailbox(mailbox_id)?;
+    if owner != account.summary.id || current_name != mailbox_name {
+        return Err("The import destination changed. Restart the import.".into());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+/// APPEND under one account lock per batch, preserving partial outcomes.
 async fn import_messages(
     app: &AppHandle,
     state: &AppState,
-    account_id: &str,
+    account: &crate::models::AccountRecord,
+    mailbox_id: i64,
     mailbox_name: &str,
     file: File,
     operation: &Operation,
@@ -650,7 +674,7 @@ async fn import_messages(
     let (file, total) = tokio::task::spawn_blocking(move || scan_records(file))
         .await
         .map_err(|_| io_failure())??;
-    let account = state.db.account(account_id)?;
+    let account_id = &account.summary.id;
     let (sender, mut receiver) = mpsc::channel::<Batch>(1);
     let cancel = operation.cancel.clone();
     let reader = tokio::task::spawn_blocking(move || send_batches(file, sender, cancel));
@@ -685,10 +709,17 @@ async fn import_messages(
                 report(app, operation, counts.confirmed + counts.skipped, total);
                 continue;
             }
-            let appended = match crate::oauth::session_secret(&account).await {
+            if validate_import_target(&state.db, account, mailbox_id, mailbox_name).is_err() {
+                counts.partial_failure = true;
+                stopped = true;
+                drop(guard);
+                report(app, operation, counts.confirmed + counts.skipped, total);
+                continue;
+            }
+            let appended = match crate::oauth::session_secret(account).await {
                 Ok(password) => {
                     mail::append::append_seen(
-                        &account,
+                        account,
                         &password,
                         mailbox_name,
                         &batch.messages,

@@ -831,6 +831,7 @@ async fn sync_folder<H: SyncHooks>(
             0,
         )?;
         db.set_highest_modseq(mailbox_id, modseq_before_fetch)?;
+        db.finish_sync_repair(mailbox_id)?;
         return Ok((false, changed));
     }
     let selected = match selected_before_write {
@@ -848,11 +849,16 @@ async fn sync_folder<H: SyncHooks>(
         return Err("Mailbox identity is unavailable.".into());
     };
     let record_arrivals = db.mailbox_effective_role(account_id, &folder.name)? == "inbox";
+    let repair_floor = db.sync_repair_uid_next(mailbox_id)?;
+    let previously_empty = !purged
+        && previous.as_ref().is_some_and(|meta| {
+            meta.uid_validity == status.uid_validity && meta.server_total == Some(0)
+        });
 
     let max_uid = db.synced_max_uid(mailbox_id)?;
     let mut new_fetched = 0u32;
     let mut catch_up_incomplete = false;
-    if max_uid == 0 {
+    if max_uid == 0 && repair_floor.is_none() && !previously_empty {
         let start = selected
             .exists
             .saturating_sub(INITIAL_MESSAGE_BATCH.saturating_sub(1))
@@ -864,7 +870,7 @@ async fn sync_folder<H: SyncHooks>(
             mailbox_id,
             EnvelopeRange::Sequence(start, selected.exists),
             cutoff.as_ref(),
-            false,
+            None,
         )
         .await?;
         db.advance_synced_max_uid(mailbox_id, fetched.max_uid)?;
@@ -911,7 +917,7 @@ async fn sync_folder<H: SyncHooks>(
                 mailbox_id,
                 EnvelopeRange::UidSet(super::folders::uid_set(chunk)?),
                 cutoff.as_ref(),
-                record_arrivals,
+                record_arrivals.then_some(repair_floor.unwrap_or(0)),
             )
             .await?;
             let chunk_high = chunk
@@ -1005,6 +1011,9 @@ async fn sync_folder<H: SyncHooks>(
         status.unseen,
         status.exists,
     )?;
+    if !catch_up_incomplete {
+        db.finish_sync_repair(mailbox_id)?;
+    }
 
     let changed = new_fetched > 0 || !unchanged;
     if quick {
@@ -1089,7 +1098,7 @@ async fn cache_envelopes(
     mailbox_id: i64,
     range: EnvelopeRange,
     cutoff: Option<&OffsetDateTime>,
-    arrivals: bool,
+    arrival_floor: Option<u32>,
 ) -> Result<EnvelopeBatch, String> {
     let query = format!("{ENVELOPE_QUERY_PREFIX}<0.{}>)", MAX_MESSAGE_BYTES + 1);
     let mut fetched = match range {
@@ -1164,10 +1173,12 @@ async fn cache_envelopes(
     let writer = db.clone();
     let owner = account_id.to_string();
     tokio::task::spawn_blocking(move || {
-        if arrivals {
-            writer.upsert_arrival_envelopes(&owner, mailbox_id, &parsed_rows)?;
-        } else {
-            writer.upsert_envelopes(&owner, mailbox_id, &parsed_rows)?;
+        match arrival_floor {
+            Some(0) => writer.upsert_arrival_envelopes(&owner, mailbox_id, &parsed_rows)?,
+            Some(floor) => {
+                writer.upsert_search_arrival_envelopes(&owner, mailbox_id, &parsed_rows, floor)?
+            }
+            None => writer.upsert_envelopes(&owner, mailbox_id, &parsed_rows)?,
         }
         writer.reconcile_flag_colors(mailbox_id, &colors)?;
         let _ = writer.repair_thread_roots(&owner, &threaded);
@@ -1247,7 +1258,7 @@ async fn backfill_batch(
                 mailbox_id,
                 EnvelopeRange::Sequence(start, sequence - 1),
                 cutoff,
-                false,
+                None,
             )
             .await?;
             if start == 1 {
@@ -1278,7 +1289,7 @@ async fn backfill_batch(
                 mailbox_id,
                 EnvelopeRange::Uid(start, oldest - 1),
                 cutoff,
-                false,
+                None,
             )
             .await?
         }
@@ -1987,7 +1998,7 @@ pub async fn refresh_mailbox_envelopes(
                 mailbox_id,
                 EnvelopeRange::Sequence(start, selected.exists),
                 cutoff.as_ref(),
-                false,
+                None,
             )
             .await?;
             let state = if start == 1 {
@@ -2010,7 +2021,7 @@ pub async fn refresh_mailbox_envelopes(
                 mailbox_id,
                 EnvelopeRange::UidOpen(start),
                 cutoff.as_ref(),
-                false,
+                None,
             )
             .await?;
         }

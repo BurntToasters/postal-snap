@@ -545,7 +545,8 @@ async fn fetch_replay_body(
     })
     .await
     .map_err(|_| MailboxOperationError::transient(format!("{action} timed out.")))??;
-    rows.retain(|item| item.uid == Some(uid) && item.body().is_some());
+    // Invalid BODY evidence must not masquerade as a missing source message.
+    rows.retain(|item| item.uid == Some(uid) || item.body().is_some());
     if rows.len() > 1 {
         return Err(MailboxOperationError::transient(format!(
             "Could not safely verify whether the {action} already completed."

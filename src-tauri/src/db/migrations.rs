@@ -51,6 +51,7 @@ const MIGRATIONS: &[(u32, Migration)] = &[
     (46, step_v46),
     (47, step_v47),
     (48, step_v48),
+    (49, step_v49),
 ];
 
 pub(super) fn migrate_schema(connection: &mut Connection) -> Result<(), String> {
@@ -1218,6 +1219,25 @@ fn step_v48(transaction: &rusqlite::Transaction<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// Rewalk legacy UID gaps without erasing cached bodies or re-notifying history.
+fn step_v49(transaction: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    ensure_column(
+        transaction,
+        "mailboxes",
+        "sync_repair_uid_next",
+        "ALTER TABLE mailboxes ADD COLUMN sync_repair_uid_next INTEGER",
+    )?;
+    transaction
+        .execute_batch(
+            "UPDATE mailboxes
+         SET sync_repair_uid_next=COALESCE(uid_next,4294967295),
+             synced_max_uid=0, uid_next=NULL
+         WHERE uid_validity IS NOT NULL
+           AND (server_total IS NOT NULL OR synced_max_uid IS NOT NULL);",
+        )
+        .map_err(db_error)
+}
+
 fn step_v44(transaction: &rusqlite::Transaction<'_>) -> Result<(), String> {
     ensure_column(
         transaction,
@@ -1760,7 +1780,7 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 48);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 49);
 
         let rows: Vec<(String, String, String, String)> = conn
             .prepare("SELECT id,match_mode,conditions_json,actions_json FROM filter_rules ORDER BY position")
@@ -1802,7 +1822,7 @@ mod tests {
         connection
             .execute_batch(
                 "CREATE TABLE accounts(id TEXT PRIMARY KEY, provider TEXT, imap_host TEXT);
-                 CREATE TABLE mailboxes(id INTEGER PRIMARY KEY, name TEXT, role TEXT);
+                 CREATE TABLE mailboxes(id INTEGER PRIMARY KEY, name TEXT, role TEXT, uid_next INTEGER, uid_validity INTEGER, server_total INTEGER);
                  CREATE TABLE folder_assignments(mailbox_id INTEGER);
                  CREATE TABLE messages(
                    id INTEGER PRIMARY KEY,

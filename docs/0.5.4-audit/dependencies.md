@@ -48,3 +48,12 @@ The safe source transition removed Chrono and its redundant timezone packages fr
 Targeted development-tool overrides update the glob and minimatch paths used by lint, license reporting and coverage. The production npm lock entries are unchanged. A clean install audited with zero vulnerabilities in both production and development. The starting lock's production signature check verified 75 signatures and 53 attestations. Full signature verification, required by Linux CI, failed because the registry returned plain text for the attestation of `typescript-eslint@8.72.2`. A fresh cache and the CI version of npm reproduced the failure. The final lock moves the 11 lint-tool entries to age-eligible 8.73.0 within the existing package range. With a fresh install, both npm 12.2.1 and 12.2.2 verified all 395 signatures and 178 attestations. The full vulnerability audit and lint also passed. [Linux workflow](../../.github/workflows/ci.yml).
 
 The integrated notices contain 75 npm and 700 Cargo packages. Both upstream licenses are included for the local serde_with package. The same 49 Cargo packages as the baseline supply SPDX metadata without packaged license text. The local comparison is recorded in `artifacts/0.5.4/cargo-license-metadata-final.json`.
+
+## Stable-readiness follow-up — December 2, 2026
+
+The follow-up on `8239e9c` plus the audit fixes found two newly failing dependency gates:
+
+- Dev-only `cross-spawn 7.0.6` was covered by critical advisory [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m). A package-scoped `npm update cross-spawn --ignore-scripts --min-release-age=3` selected 7.1.2 within the existing dependency ranges. Only that npm lock entry changed; production dependencies did not. Both npm vulnerability scopes subsequently reported zero, and full provenance verification passed 395 registry signatures and 178 attestations.
+- `sha2 0.11.2`, reached through Tauri code generation and a target-specific notification dependency, was yanked. Version 0.11.3 was still younger than the 72-hour policy, so `node scripts/cargo-safe-update.mjs --manifest-path src-tauri/Cargo.toml --package sha2@0.11.2 --precise 0.11.1` selected the unyanked, compatible October release instead. The updater verified its checksum and age. The subsequent online RustSec scan passed across 704 locked entries.
+
+No advisory exception or publication-age override was added. Regenerated notices contain 75 npm and 703 Cargo entries; the existing 49-package SPDX-only warning remains.

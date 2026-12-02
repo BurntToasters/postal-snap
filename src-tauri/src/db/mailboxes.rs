@@ -181,7 +181,7 @@ impl Database {
                     "UPDATE mailboxes SET role=?1, role_source=?2, uid_validity=?3, uid_next=NULL,
                      server_unread=NULL, server_total=0, local_total_delta=0, local_unread_delta=0,
                      counts_generation=counts_generation+1, server_available=1,
-                     synced_max_uid=NULL, backfill_uid=NULL, backfill_state='active', highest_modseq=NULL, last_flag_scan_at=NULL
+                     synced_max_uid=NULL, sync_repair_uid_next=NULL, backfill_uid=NULL, backfill_state='active', highest_modseq=NULL, last_flag_scan_at=NULL
                      WHERE id=?4",
                     params![role.as_str(), role_source, uid_validity, stable_id],
                 )
@@ -809,6 +809,19 @@ impl Database {
                 |row| row.get(0),
             )
             .map_err(db_error)
+    }
+
+    pub fn sync_repair_uid_next(&self, mailbox_id: i64) -> Result<Option<u32>, String> {
+        self.read_conn()?
+            .query_row("SELECT sync_repair_uid_next FROM mailboxes WHERE id=?1", [mailbox_id], |row| row.get(0))
+            .map_err(db_error)
+    }
+
+    pub fn finish_sync_repair(&self, mailbox_id: i64) -> Result<(), String> {
+        self.conn()?
+            .execute("UPDATE mailboxes SET sync_repair_uid_next=NULL WHERE id=?1", [mailbox_id])
+            .map_err(db_error)?;
+        Ok(())
     }
 
     pub fn advance_synced_max_uid(&self, mailbox_id: i64, max_uid: u32) -> Result<(), String> {

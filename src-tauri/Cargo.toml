@@ -1,6 +1,6 @@
 [package]
 name = "postal-snap"
-version = "0.5.4-beta.4"
+version = "0.5.4"
 description = "A calm, accessible desktop email client."
 authors = ["BurntToasters <code@rosie.run>"]
 edition = "2021"
@@ -90,6 +90,7 @@ windows = { version = "0.61.3", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

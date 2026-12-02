@@ -4,6 +4,8 @@
 compile_error!("macos-vibrancy uses a private API and must not ship in Mac App Store builds");
 
 mod app_nap;
+#[cfg(test)]
+mod audit_regression_tests;
 mod bounded_file;
 mod bridge;
 mod commands;

@@ -338,7 +338,7 @@ async fn bridge_recovery_protocol_integration() {
                 .is_some_and(|message| message.id == legacy_ampersand_message_id),
     ));
     recovery_findings.push((
-        "legacy UID state survives startup migration before sync",
+        "legacy UID generation survives while startup schedules gap repair",
         legacy_db
             .mailbox_sync_meta(legacy_japanese_id)
             .unwrap()
@@ -348,7 +348,8 @@ async fn bridge_recovery_protocol_integration() {
                 .mailbox_sync_meta(legacy_japanese_id)
                 .unwrap()
                 .uid_next
-                == Some(2),
+                .is_none()
+            && legacy_db.sync_repair_uid_next(legacy_japanese_id).unwrap() == Some(2),
     ));
     recovery_findings.push((
         "legacy folder assignment survives startup migration before sync",
@@ -1892,6 +1893,8 @@ async fn bridge_sync_refusals_preserve_cached_mail_integration() {
                 .pop()
                 .expect("seeded cache message");
             message_ids.insert(name.to_string(), row.id);
+            // This fixture represents a completed sync, not a search-only hit.
+            db.advance_synced_max_uid(mailbox_id, 1).unwrap();
         }
         let flag_payload = serde_json::json!({
             "messageId": message_ids["INBOX"],

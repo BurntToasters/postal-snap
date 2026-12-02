@@ -558,7 +558,8 @@ try {
   const protocolEmptyFolderSearchFixture = await startProtocolFixture(
     "EMPTYFOLDER",
     {
-      capabilities: ["IMAP4rev1"],
+      // Reach SEARCH; production refuses deletion without scoped EXPUNGE.
+      capabilities: ["IMAP4rev1", "UIDPLUS"],
       messages: {
         Archive: cachedMessages.Archive,
       },
