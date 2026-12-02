@@ -914,13 +914,13 @@ test("flatpak sideload bundle exports stable without a linted branch field", asy
   });
 });
 
-test("package download links advance while audited beta notes remain populated", async () => {
+test("package download links advance while current release notes remain populated", async () => {
   const changelog = await readFile(join(root, "CHANGELOG.md"), "utf8");
   const version = JSON.parse(
     await readFile(join(root, "package.json"), "utf8"),
   ).version;
-  const auditedVersion = "0.5.4-beta.1";
-  const start = changelog.indexOf(`## Changes in \`v${auditedVersion}:\``);
+  // Stable promotion folds beta sections into the current version's section.
+  const start = changelog.indexOf(`## Changes in \`v${version}:\``);
   assert.notEqual(start, -1);
   const nextHeading = changelog.indexOf("## Changes in ", start + 1);
   const end = nextHeading === -1 ? changelog.length : nextHeading;
