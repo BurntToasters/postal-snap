@@ -15,8 +15,12 @@ export interface ServerConfig {
   username: string;
 }
 
+export type AppPasswordPolicy = "required" | "requiredWith2fa" | "none";
+export type PasswordFormat = "appleHyphenated" | "groupedSpaces" | "standard";
+
 export interface AccountSetupRequest {
   provider: ProviderKind;
+  providerId?: string;
   email: string;
   displayName: string;
   password: string;
@@ -32,10 +36,13 @@ export type MailSettingsDiscovery =
       providerId: string;
       providerName: string;
       accountProvider: ProviderKind;
-      source: "preset" | "mx" | "autoconfig";
+      source: "preset" | "mx" | "autoconfig" | "srv";
       imap: ServerConfig;
       smtp: ServerConfig;
       appPasswordUrl?: string | null;
+      appPasswordPolicy?: AppPasswordPolicy;
+      passwordFormat?: PasswordFormat;
+      setupHintKey?: string | null;
     }
   | {
       status: "unsupported";
@@ -51,6 +58,10 @@ export type DraftSourceKind = "reply" | "reply_all" | "forward" | "redirect";
 export interface AccountSummary {
   id: string;
   provider: ProviderKind;
+  providerId?: string | null;
+  appPasswordPolicy?: AppPasswordPolicy | null;
+  appPasswordUrl?: string | null;
+  passwordFormat?: PasswordFormat | null;
   email: string;
   displayName: string;
   syncState: SyncPhase;
@@ -391,13 +402,20 @@ export interface MboxExportResult {
   operationId?: string | null;
   exported: number;
   skipped: number;
+  /** False means no archive was saved because it could not be complete. */
+  committed: boolean;
 }
 
 export interface MboxImportResult {
   /** Absent when the open dialog was dismissed; nothing ran. */
   operationId?: string | null;
-  imported: number;
+  /** APPEND commands with a confirmed successful server response. */
+  confirmed: number;
   skipped: number;
+  /** APPEND commands whose server outcome could not be confirmed. */
+  uncertain: number;
+  cancelled: boolean;
+  partialFailure: boolean;
 }
 
 export interface MboxProgressEvent {
@@ -441,6 +459,15 @@ export interface SearchQuery {
   text: string;
   allFolders: boolean;
   limit: number;
+  /** Continue an all-folder server search after this mailbox. */
+  resumeAfterMailboxId?: number;
+}
+
+export interface ServerSearchResult {
+  messages: MessageSummary[];
+  complete: boolean;
+  partial?: boolean;
+  resumeAfterMailboxId?: number | null;
 }
 
 export interface SyncState {
@@ -672,9 +699,19 @@ export interface CacheUsage {
   attachmentLeftovers?: boolean;
 }
 export type RemoteImageResult =
-  | { status: "loaded"; dataUrl: string }
+  | {
+      status: "loaded";
+      dataUrl: string;
+      byteCount: number;
+      pixelCount: number;
+    }
   | { status: "blocked" }
   | { status: "reportedThreat" };
+
+export interface InlineImageResult {
+  dataUrl: string;
+  pixelCount: number;
+}
 
 export interface ExternalLinkCheck {
   url: string;
@@ -687,14 +724,36 @@ export interface BridgeCertificate {
   fingerprint: string;
   expiresAt: string;
 }
+export type FailedOfflineKind = "move" | "copy" | "flags" | "keyword" | "other";
+export interface FailedOfflineOperation {
+  id: number;
+  kind: FailedOfflineKind;
+  reviewToken: string;
+}
+export interface FailedOfflineOperationRef {
+  id: number;
+  reviewToken: string;
+}
+export interface FailedOfflineOperations {
+  items: FailedOfflineOperation[];
+  totalCount: number;
+}
+export interface ConnectionBlockers {
+  queuedChanges: number;
+  unsentMessages: number;
+}
+export interface FailedOfflineDismissal {
+  dismissedCount: number;
+  blockers: ConnectionBlockers;
+}
 export interface AccountConnection {
   imap: ServerConfig;
   smtp: ServerConfig;
   certificate?: BridgeCertificate | null;
-  blockers?: { queuedChanges: number; unsentMessages: number };
+  blockers?: ConnectionBlockers;
 }
 export interface FolderAssignment {
-  role: "sent" | "drafts" | "archive" | "junk" | "trash";
+  role: "inbox" | "sent" | "drafts" | "archive" | "junk" | "trash";
   mailboxId: number | null;
   missing: boolean;
 }

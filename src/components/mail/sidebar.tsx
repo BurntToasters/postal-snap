@@ -316,9 +316,11 @@ export function Sidebar({
               type="button"
               className="unread-folders-toggle"
               aria-pressed={unreadFoldersOnly}
+              aria-label={strings.mail.unreadFolders}
+              title={strings.mail.unreadFolders}
               onClick={() => onUnreadFoldersOnlyChange(!unreadFoldersOnly)}
             >
-              {strings.mail.unreadFolders}
+              {strings.mail.unreadFoldersShort}
             </button>
           }
         >

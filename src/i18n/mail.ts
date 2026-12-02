@@ -169,6 +169,7 @@ export const mail = {
   addAccount: "Add account",
   mailboxes: "Mailboxes",
   unreadFolders: "Unread folders",
+  unreadFoldersShort: "Unread",
   pinnedFolders: "Pinned",
   hiddenFolders: "Hidden",
   findMailbox: "Find a mailbox",
@@ -241,7 +242,7 @@ export const mail = {
   noOutboxMatch: "No queued messages match this search.",
   outboxEmptyBody: "This message has no text yet.",
   offlineChangesDropped:
-    "Some offline changes could not be applied and were undone.",
+    "Some offline changes could not be applied. Review the affected mail before trying again.",
   noSnoozed: "Nothing snoozed.",
   noSnoozedHint: "Snoozed messages return to your inbox when their time comes.",
   noSnoozedMatch: "No snoozed messages match this search.",
@@ -318,6 +319,9 @@ export const mail = {
   // The detail is server text: keep only its first sentence.
   partialSearch: (detail: string) =>
     `Server search unavailable. Showing cached results. ${detail.split(/(?<=[.!?])\s/)[0] ?? ""}`.trimEnd(),
+  serverSearchStopped:
+    "Server search stopped early. Some folders were not fully searched.",
+  searchMoreFolders: "Search more folders",
   noSearchResultsHint: "Check the spelling, or search all mailboxes.",
   noSearchResults: (query: string) =>
     `No messages matching "${query}". Check your spelling or try All Folders.`,
@@ -414,4 +418,13 @@ export const mail = {
     count === 1 ? "Imported 1 message." : `Imported ${count} messages.`,
   mboxSkippedCount: (count: number) =>
     count === 1 ? "1 message was skipped." : `${count} messages were skipped.`,
+  mboxExportIncomplete: (exported: number, skipped: number) =>
+    `No file was saved because a complete mailbox snapshot could not be verified. ${exported} messages were read; ${skipped} could not be included. Sync all mail and try again; any earlier archive was left unchanged.`,
+  mboxImportInterrupted: (
+    confirmed: number,
+    skipped: number,
+    uncertain: number,
+    cancelled: boolean,
+  ) =>
+    `Import ${cancelled ? "cancelled" : "stopped after a failure"}. Confirmed: ${confirmed}; skipped: ${skipped}; uncertain: ${uncertain}. ${uncertain > 0 ? "Check the mailbox before importing again; an uncertain message may have arrived." : confirmed > 0 ? "Confirmed messages remain; check the mailbox before repeating." : "No messages were confirmed."}`,
 } as const;

@@ -69,6 +69,7 @@ jobs:
       - run: npm run test:cov
       - run: npm run test:release-assets
       - run: npm run test:rust
+      - run: npm run test:vendored-imap
       - run: npm run test:mail-integration
       - run: npm run build
       - run: npm run audit:npm

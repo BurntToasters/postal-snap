@@ -155,6 +155,8 @@ export const reader = {
   threatImage: "Image from a reported potentially dangerous address",
   threatImages: (count: number) =>
     `${count} image${count === 1 ? "" : "s"} from a reported potentially dangerous address kept blocked.`,
+  imagePreviewLimit:
+    "Image skipped because this message reached its preview limit",
   retryImages: "Retry loading images",
   messageContent: "Message content",
   attachments: "Attachments",
@@ -173,8 +175,10 @@ export const reader = {
   nextFile: "Next file",
   zoomIn: "Zoom in",
   zoomOut: "Zoom out",
+  zoomReset: "Reset zoom",
   previewTitle: (filename: string) => `Preview of ${filename}`,
   pdfPageAlt: (page: number, total: number) => `Page ${page} of ${total}`,
+  pdfPages: (count: number) => (count === 1 ? "1 page" : `${count} pages`),
   pagesTruncated:
     "Only the first pages are shown. Save the file to see the rest.",
   openEmlFile: "Open email file…",
@@ -235,6 +239,8 @@ export const reader = {
     "The sender decides whether and when to act on it. You may still get a few more messages.",
   unsubscribeFailed:
     "The unsubscribe request was not sent. Try again later, or use the sender's own unsubscribe page.",
+  unsubscribePageFailed:
+    "Postal Snap could not open the unsubscribe page. Try again later.",
   showOriginal: "Show original",
   originalTitle: "Original message",
   originalHeaders: "Headers",

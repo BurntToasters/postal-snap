@@ -1656,13 +1656,16 @@ describe("MessageReader", () => {
       ],
     });
     setReaderState(message);
-    vi.spyOn(api, "readMessageInlineImage").mockResolvedValue(
-      "data:image/png;base64,AA==",
-    );
+    vi.spyOn(api, "readMessageInlineImage").mockResolvedValue({
+      dataUrl: "data:image/png;base64,AA==",
+      pixelCount: 1,
+    });
     vi.spyOn(api, "fetchRemoteImage")
       .mockResolvedValueOnce({
         status: "loaded",
         dataUrl: "data:image/png;base64,AQ==",
+        byteCount: 1,
+        pixelCount: 1,
       })
       .mockResolvedValueOnce({ status: "blocked" })
       .mockResolvedValueOnce({ status: "reportedThreat" })
@@ -1688,6 +1691,59 @@ describe("MessageReader", () => {
     ).toBeEnabled();
   });
 
+  it("stops admitting old-message CID reads after selection changes", async () => {
+    const oldMessage = readerMessage({
+      htmlBody: Array.from(
+        { length: 5 },
+        (_, index) => `<img src="cid:inline-${index}">`,
+      ).join(""),
+      attachments: Array.from({ length: 5 }, (_, index) => ({
+        id: `part-${index}`,
+        filename: `${index}.png`,
+        contentType: "image/png",
+        size: 1,
+        inline: true,
+        contentId: `inline-${index}`,
+      })),
+    });
+    const nextMessage = readerMessage({
+      id: 2,
+      uid: 2,
+      subject: "Next message",
+      htmlBody: "<p>Next message is ready.</p>",
+    });
+    setReaderState(oldMessage);
+    const pending: Array<() => void> = [];
+    vi.spyOn(api, "readMessageInlineImage").mockImplementation(
+      () =>
+        new Promise((resolve) =>
+          pending.push(() =>
+            resolve({ dataUrl: "data:image/png;base64,AQ==", pixelCount: 1 }),
+          ),
+        ),
+    );
+    render(<MessageReader />);
+
+    await waitFor(() =>
+      expect(api.readMessageInlineImage).toHaveBeenCalledTimes(2),
+    );
+    act(() => useAppStore.getState().selectMessage(nextMessage));
+    await waitFor(() =>
+      expect(useAppStore.getState().selectedMessage?.id).toBe(nextMessage.id),
+    );
+    await act(async () => {
+      pending[0]?.();
+      pending[1]?.();
+      await Promise.resolve();
+    });
+
+    expect(api.readMessageInlineImage).toHaveBeenCalledTimes(2);
+    expect(
+      (screen.getByTitle(strings.reader.messageContent) as HTMLIFrameElement)
+        .srcdoc,
+    ).toContain("Next message is ready.");
+  });
+
   it("requires consent even for a remembered From address", async () => {
     const message = readerMessage({
       htmlBody: '<p>Picture</p><img src="https://img.example/one.png">',
@@ -1703,6 +1759,8 @@ describe("MessageReader", () => {
     vi.spyOn(api, "fetchRemoteImage").mockResolvedValue({
       status: "loaded",
       dataUrl: "data:image/png;base64,AQ==",
+      byteCount: 1,
+      pixelCount: 1,
     });
     render(<MessageReader />);
     const load = await screen.findByRole("button", {
@@ -1716,8 +1774,51 @@ describe("MessageReader", () => {
     await waitFor(() =>
       expect(api.fetchRemoteImage).toHaveBeenCalledWith(
         "https://img.example/one.png",
+        10 * 1024 * 1024,
+        20_000_000,
       ),
     );
+  });
+
+  it("loads remote images one at a time within message byte and pixel budgets", async () => {
+    setReaderState(
+      readerMessage({
+        htmlBody:
+          '<img src="https://img.example/one.png"><img src="https://img.example/two.png"><img src="https://img.example/three.png"><img src="https://img.example/four.png">',
+      }),
+    );
+    const calls: Array<[string, number, number]> = [];
+    let active = 0;
+    let maxActive = 0;
+    vi.spyOn(api, "fetchRemoteImage").mockImplementation(
+      async (url, maxBytes, maxPixels) => {
+        calls.push([url, maxBytes, maxPixels]);
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await Promise.resolve();
+        active -= 1;
+        return {
+          status: "loaded",
+          dataUrl: "data:image/png;base64,AQ==",
+          byteCount: url.endsWith("three.png") ? maxBytes : 5,
+          pixelCount: url.endsWith("three.png") ? maxPixels : 3,
+        };
+      },
+    );
+    render(<MessageReader />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: strings.reader.loadImages }),
+    );
+
+    await waitFor(() => expect(calls).toHaveLength(3));
+    await screen.findByRole("button", { name: strings.reader.retryImages });
+    expect(api.fetchRemoteImage).toHaveBeenCalledTimes(3);
+    expect(maxActive).toBe(1);
+    expect(calls).toEqual([
+      ["https://img.example/one.png", 10 * 1024 * 1024, 20_000_000],
+      ["https://img.example/two.png", 10 * 1024 * 1024 - 5, 19_999_997],
+      ["https://img.example/three.png", 10 * 1024 * 1024 - 10, 19_999_994],
+    ]);
   });
 
   it("says when a link's text is a different address", async () => {

@@ -31,6 +31,11 @@
   padding-block: var(--folder-pane-pad-block);
 }
 
+/* Windows: no top pad above the thin drag edge. */
+:root[data-density="compact"][data-platform="windows"] .folder-pane {
+  padding-top: 0;
+}
+
 :root[data-density="compact"] .folder-pane .folder svg {
   width: var(--icon-md);
   height: var(--icon-md);

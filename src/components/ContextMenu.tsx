@@ -570,10 +570,14 @@ export function ContextMenuHost() {
     const onIframe = (event: Event) => {
       const detail = (event as CustomEvent<IframeContextMenuDetail>).detail;
       if (!detail) return;
-      // Return focus to the message body once the menu closes.
-      openerRef.current = document.querySelector<HTMLElement>(
-        ".message-body iframe",
-      );
+      // Return focus to the active (non-inert) message body once the menu closes.
+      openerRef.current =
+        document.querySelector<HTMLElement>(
+          ".eml-viewer .message-body iframe",
+        ) ??
+        document.querySelector<HTMLElement>(
+          ".message-body iframe:not([inert])",
+        );
       openAt(detail.x, detail.y, iframeTargetFromDetail(detail), null);
     };
     const onKeyOpen = (event: KeyboardEvent) => {
@@ -673,9 +677,9 @@ export function ContextMenuHost() {
     const node = menuRef.current;
     if (!node || !menu) return;
     const pad = 8;
-    // Measure at natural height: below the pointer, else above, else the
-    // whole viewport, so the menu scrolls only when it cannot fit.
-    node.style.maxHeight = "";
+    // Measure at natural height: below the pointer, else above, else shifted
+    // up within the viewport, so the menu scrolls only when it cannot fit.
+    node.style.maxHeight = "none";
     const rect = node.getBoundingClientRect();
     const belowRoom = window.innerHeight - pad - menu.y;
     const aboveRoom = menu.y - pad;
@@ -688,7 +692,7 @@ export function ContextMenuHost() {
       top = menu.y - rect.height;
       room = aboveRoom;
     } else {
-      top = pad;
+      top = Math.max(pad, window.innerHeight - pad - rect.height);
       room = window.innerHeight - pad * 2;
     }
     let left = menu.x;

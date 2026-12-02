@@ -1,4 +1,5 @@
 pub mod append;
+pub(crate) mod body_limit;
 pub mod connect;
 pub mod failure;
 pub mod flowed;
@@ -56,6 +57,10 @@ impl BodyBudget {
         self.consumed = next;
         true
     }
+
+    pub(crate) fn remaining(&self, max_total: usize) -> usize {
+        max_total.saturating_sub(self.consumed)
+    }
 }
 
 pub struct PreparedMessage {
@@ -85,6 +90,7 @@ pub struct RemoteDraftData {
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
     pub subject: String,
+    pub has_html: bool,
     pub html_body: String,
     pub text_body: String,
     pub in_reply_to: Option<String>,
@@ -105,8 +111,10 @@ pub use folders::{
     MoveReplayFlags, SourceKeyword,
 };
 pub use icloud::discover_icloud_aliases;
+#[cfg(test)]
+pub use remote_drafts::fetch_remote_drafts;
 pub use remote_drafts::{
-    delete_remote_draft, extract_attachment, fetch_remote_drafts, upsert_remote_draft,
+    delete_remote_draft, extract_attachment, fetch_remote_drafts_for_validity, upsert_remote_draft,
 };
 pub use send::{
     apply_signature, ensure_sent_copy, prepare_draft_message, prepare_message, prepare_redirect,

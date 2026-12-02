@@ -5,7 +5,7 @@ import { installMockIpc } from "./mock-ipc";
 import { attachArtifacts, ipcCommands } from "./ipc";
 
 // Failure modes covered here:
-// 1. One-click unsubscribe fires without a confirmation that names the host.
+// 1. Sender-supplied list headers do not enable one-click without verified DKIM.
 // 2. The frontend sends a URL to Rust (Rust must re-read the stored header).
 // 3. Copy claims "unsubscribed" instead of "request sent"; a failure looks
 //    like success.
@@ -26,7 +26,7 @@ async function openMore(page: Page, query: string) {
   if (query.includes("unsub=")) await revealMenuItem(page, "Unsubscribe");
 }
 
-test("one-click asks with the host first, then sends only ids", async ({
+test("unverified list headers use the reviewed HTTPS flow", async ({
   page,
 }, testInfo) => {
   let prompt = "";
@@ -36,24 +36,19 @@ test("one-click asks with the host first, then sends only ids", async ({
   });
   await openMore(page, "?unsub=oneClick");
   await page.getByRole("menuitem", { name: /Unsubscribe/ }).click();
-  const status = page.getByRole("status").filter({
-    hasText: "Unsubscribe request sent",
-  });
-  await expect(status).toBeVisible();
-  await expect(status).not.toContainText(/you are unsubscribed/i);
-  const body = prompt.split("\n\n").slice(1);
-  expect(body[0]).toBe("lists.example.test");
+  await expect
+    .poll(async () => ipcCommands(page))
+    .toContain("open_external_url");
+  expect(prompt).toContain("lists.example.test");
+  expect(prompt).toContain("Open it in your browser?");
   const calls = await page.evaluate(
     () => window.__POSTAL_SNAP_TEST__?.ipcCalls ?? [],
   );
-  const request = calls.find((c) => c.command === "unsubscribe_one_click");
-  expect(request?.args).toEqual({ accountId: "account-1", messageId: 10 });
-  expect(JSON.stringify(request)).not.toContain("https://");
-  expect(await ipcCommands(page)).not.toContain("open_external_url");
-  await attachArtifacts(page, testInfo, "unsubscribe-one-click");
+  expect(calls.some((c) => c.command === "unsubscribe_one_click")).toBe(false);
+  await attachArtifacts(page, testInfo, "unsubscribe-unverified-dkim");
 });
 
-test("declining the one-click prompt sends nothing", async ({
+test("declining the reviewed HTTPS prompt opens nothing", async ({
   page,
 }, testInfo) => {
   page.once("dialog", (dialog) => void dialog.dismiss());
@@ -61,20 +56,22 @@ test("declining the one-click prompt sends nothing", async ({
   await page.getByRole("menuitem", { name: /Unsubscribe/ }).click();
   await expect(page.getByText("Unsubscribe request sent")).toHaveCount(0);
   expect(await ipcCommands(page)).not.toContain("unsubscribe_one_click");
-  await attachArtifacts(page, testInfo, "unsubscribe-declined");
+  expect(await ipcCommands(page)).not.toContain("open_external_url");
+  await attachArtifacts(page, testInfo, "unsubscribe-unverified-declined");
 });
 
-test("a failed request is shown as an error, not as sent", async ({
+test("a failed fallback page open is shown as an error, not as sent", async ({
   page,
 }, testInfo) => {
   page.once("dialog", (dialog) => void dialog.accept());
   await openMore(page, "?unsub=oneClick&unsubFail=1");
   await page.getByRole("menuitem", { name: /Unsubscribe/ }).click();
   await expect(page.locator(".error-toast")).toContainText(
-    "unsubscribe request was not sent",
+    "could not open the unsubscribe page",
   );
   await expect(page.getByText("Unsubscribe request sent")).toHaveCount(0);
-  await attachArtifacts(page, testInfo, "unsubscribe-failed");
+  expect(await ipcCommands(page)).not.toContain("unsubscribe_one_click");
+  await attachArtifacts(page, testInfo, "unsubscribe-fallback-open-failed");
 });
 
 test("mailto opens a prefilled composer and sends nothing", async ({

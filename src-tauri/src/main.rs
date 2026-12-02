@@ -4,11 +4,14 @@
 compile_error!("macos-vibrancy uses a private API and must not ship in Mac App Store builds");
 
 mod app_nap;
+#[cfg(test)]
+mod audit_regression_tests;
 mod bounded_file;
 mod bridge;
 mod commands;
 mod content_blocking;
 mod credentials;
+mod date_time;
 mod db;
 mod download_mark;
 mod html_sanitize;
@@ -58,6 +61,11 @@ use tauri::{
 const MAC_TRAFFIC_LIGHTS: tauri::LogicalPosition<f64> = tauri::LogicalPosition::new(18.0, 22.0);
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(pdf_preview::PDF_WORKER_ARGUMENT))
+    {
+        std::process::exit(pdf_preview::worker_main());
+    }
     let builder = tauri::Builder::default()
         .on_menu_event(|app, event| {
             let action = event.id().as_ref();
@@ -120,50 +128,79 @@ fn main() {
             // Windows keeps the mail database in the local (non-roaming)
             // profile; migrate any legacy roaming database first.
             let target_dir = storage::mail_data_dir(app.handle())?;
-            let mail_dir = match storage::migrate_legacy_mail_data(&data_dir, &target_dir) {
-                Ok(_) => target_dir,
-                Err(_) => {
-                    // Keep using the legacy folder so no mail is hidden.
-                    eprintln!("Mail data migration did not complete; using the previous folder.");
-                    data_dir.clone()
+            let migration = storage::migrate_legacy_mail_data(&data_dir, &target_dir);
+            let (mail_dir, migration_error) = match migration {
+                Ok(_) => (target_dir, None),
+                Err(storage::MigrationError::LegacySafe) => {
+                    eprintln!(
+                        "Mail data migration did not complete; the previous profile is intact."
+                    );
+                    (data_dir.clone(), None)
+                }
+                Err(error @ storage::MigrationError::RecoveryRequired) => {
+                    eprintln!(
+                        "Mail data migration requires recovery; mail storage stays closed."
+                    );
+                    (target_dir, Some(error.to_string()))
                 }
             };
-            std::fs::create_dir_all(&mail_dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&mail_dir, std::fs::Permissions::from_mode(0o700))?;
+            if migration_error.is_none() {
+                std::fs::create_dir_all(&mail_dir)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(
+                        &mail_dir,
+                        std::fs::Permissions::from_mode(0o700),
+                    )?;
+                }
             }
             let database_path = mail_dir.join("postal-snap.sqlite3");
             let attachment_dir = mail_dir.join("draft-attachments");
-            std::fs::create_dir_all(&attachment_dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&attachment_dir, std::fs::Permissions::from_mode(0o700))?;
+            if migration_error.is_none() {
+                std::fs::create_dir_all(&attachment_dir)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(
+                        &attachment_dir,
+                        std::fs::Permissions::from_mode(0o700),
+                    )?;
+                }
             }
             let orphan_cleanup_dir = attachment_dir.clone();
             let compact_marker = commands::compact_marker_for(&attachment_dir);
             let orphan_marker = commands::orphan_marker_for(&attachment_dir);
             // A database that cannot open must not exit silently: open an
             // empty stand-in and explain in the window. Nothing is written.
-            let (database, database_error) = match db::Database::open(&database_path) {
-                Ok(database) => (database, None),
-                Err(error) => (
+            let (database, database_error) = if let Some(error) = migration_error {
+                (
                     db::Database::unavailable().map_err(std::io::Error::other)?,
-                    Some(if error == db::NEWER_DATABASE {
-                        "This mail was saved by a newer version of Postal Snap. Install the latest Postal Snap to open it. Your mail data was not changed."
-                    } else {
-                        "Postal Snap could not open its mail database. Your mail data was not deleted. Restart your computer, then open Postal Snap again."
-                    }),
-                ),
+                    Some(error),
+                )
+            } else {
+                match db::Database::open(&database_path) {
+                    Ok(database) => (database, None),
+                    Err(error) => (
+                        db::Database::unavailable().map_err(std::io::Error::other)?,
+                        Some(if error == db::NEWER_DATABASE {
+                            "This mail was saved by a newer version of Postal Snap. Install the latest Postal Snap to open it. Your mail data was not changed."
+                        } else {
+                            "Postal Snap could not open its mail database. Your mail data was not deleted. Restart your computer, then open Postal Snap again."
+                        }
+                        .to_string()),
+                    ),
+                }
             };
             if database_error.is_none() {
                 // Idempotent: also repairs grants left behind by an earlier
                 // migration whose rebase did not finish.
                 if mail_dir != data_dir
                     && database
-                        .rebase_file_grant_paths(&data_dir.join(storage::ATTACHMENT_DIR), &attachment_dir)
+                        .rebase_file_grant_paths(
+                            &data_dir.join(storage::ATTACHMENT_DIR),
+                            &attachment_dir,
+                        )
                         .is_err()
                 {
                     eprintln!("Saved attachment locations could not be updated.");
@@ -182,11 +219,12 @@ fn main() {
                     Ok(settings) => (settings, None),
                     Err(_) => (
                         settings::SettingsStore::unavailable(settings_path),
-                        Some("Postal Snap could not open its settings file. Check free disk space and folder permissions, then restart Postal Snap."),
+                        Some("Postal Snap could not open its settings file. Check free disk space and folder permissions, then restart Postal Snap.".to_string()),
                     ),
                 }
             };
             let storage_error = database_error.or(settings_error);
+            let storage_unavailable = storage_error.is_some();
             app.manage(AppState::new(database, settings, attachment_dir));
             if std::env::args().any(|argument| argument == "--cleanup-credentials") {
                 if let Ok(accounts) = app.state::<AppState>().db.list_accounts() {
@@ -206,7 +244,7 @@ fn main() {
                 storage_error,
                 app.state::<AppState>().db.list_accounts(),
             ) {
-                (Some(error), _) => (Vec::new(), Some(error.to_string())),
+                (Some(error), _) => (Vec::new(), Some(error)),
                 (None, Ok(accounts)) => (accounts, None),
                 (None, Err(_)) => (
                     Vec::new(),
@@ -216,7 +254,7 @@ fn main() {
                 ),
             };
             let has_startup_error = startup_error.is_some();
-            if storage_error.is_some() {
+            if storage_unavailable {
                 app.state::<AppState>().set_storage_unavailable();
             } else {
                 let db = app.state::<AppState>().db.clone();
@@ -268,7 +306,12 @@ fn main() {
                 .title_bar_style(tauri::TitleBarStyle::Overlay)
                 .hidden_title(true)
                 .traffic_light_position(MAC_TRAFFIC_LIGHTS);
-            #[cfg(all(target_os = "macos", feature = "macos-vibrancy"))]
+            // Native glass needs a transparent surface; the base config stays
+            // opaque for macOS Store and Linux builds.
+            #[cfg(any(
+                target_os = "windows",
+                all(target_os = "macos", feature = "macos-vibrancy")
+            ))]
             let window_builder = window_builder.transparent(true);
             // Frameless custom caption (IYERIS/Zinnia). Do not attach a Win32
             // menubar onto this HWND — muda paints it through glass on activate.
@@ -387,12 +430,16 @@ fn main() {
             commands::opened::open_eml_file,
             commands::opened::get_opened_message,
             commands::opened::close_opened_message,
+            commands::opened::drain_opened_message_tokens,
+            commands::opened::acknowledge_opened_message_token,
             commands::opened::save_opened_attachment,
             commands::opened::preview_opened_attachment,
             commands::attachments::view_attachment_message,
             commands::drag::start_attachment_drag,
             commands::drag::start_message_drag,
             commands::compatibility::get_account_connection,
+            commands::compatibility::get_failed_offline_operations,
+            commands::compatibility::dismiss_failed_offline_operations,
             commands::compatibility::update_account_connection,
             commands::compatibility::import_bridge_certificate,
             commands::compatibility::approve_bridge_certificate,

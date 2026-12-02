@@ -10,7 +10,12 @@ use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
 /// Pages rendered per document; later pages only set `pages_truncated`.
 pub(crate) const MAX_RENDERED_PAGES: usize = 20;
@@ -20,26 +25,67 @@ pub(crate) const MAX_PAGE_WIDTH: u32 = 1600;
 pub(crate) const MAX_PAGE_PIXELS: u64 = 4_000_000;
 /// PNG bytes per document before base64, so one preview stays bounded over IPC.
 pub(crate) const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
-/// Wall-clock budget for one preview, including queueing on the blocking pool.
+/// Wall-clock budget for one preview, including queueing and worker cleanup.
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const PDF_WORKER_ARGUMENT: &str = "--postal-snap-pdf-worker";
+const MAX_WORKER_OUTPUT_BYTES: usize = MAX_OUTPUT_BYTES * 4 / 3 + 64 * 1024;
+#[cfg(not(test))]
+static PDF_WORKER_SLOTS: Semaphore = Semaphore::const_new(1);
 /// Never upscale past 2x; small pages stay small.
 const MAX_SCALE: f32 = 2.0;
 
 /// Rendered pages for one PDF.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RenderedPdf {
     pub pages: Vec<String>,
     pub page_count: u32,
     pub pages_truncated: bool,
 }
 
-/// Render a PDF into a preview. Blocking work runs on the blocking pool.
+/// Render a PDF in a bounded child process so the deadline can stop parsing.
 pub(crate) async fn render_pdf_pages(
     filename: String,
     bytes: Vec<u8>,
 ) -> Result<AttachmentPreview, String> {
+    if bytes.len() > crate::commands::attachments::MAX_PREVIEW_BYTES {
+        return Err("This attachment is too large to preview.".into());
+    }
     let size = bytes.len() as u64;
-    let rendered = bounded(PREVIEW_TIMEOUT, move || render_document(&bytes)).await?;
+    #[cfg(test)]
+    let rendered = guard(|| {
+        render_document_with_deadline(
+            &bytes,
+            MAX_OUTPUT_BYTES,
+            Some(std::time::Instant::now() + PREVIEW_TIMEOUT),
+        )
+    })?;
+    #[cfg(not(test))]
+    let rendered = {
+        let deadline = Instant::now() + PREVIEW_TIMEOUT;
+        let executable = std::env::current_exe().map_err(|_| PDF_UNAVAILABLE.to_string())?;
+        let mut command = Command::new(executable);
+        command
+            .env_clear()
+            .arg(PDF_WORKER_ARGUMENT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let worker = tokio::spawn(run_worker_process(
+            command,
+            bytes,
+            deadline,
+            &PDF_WORKER_SLOTS,
+        ));
+        let output = tokio::time::timeout_at(deadline, worker)
+            .await
+            .map_err(|_| PDF_UNAVAILABLE.to_string())?
+            .map_err(|_| PDF_UNAVAILABLE.to_string())??;
+        let response: WorkerResponse =
+            serde_json::from_slice(&output).map_err(|_| PDF_UNAVAILABLE.to_string())?;
+        response
+            .rendered
+            .ok_or_else(|| PDF_UNAVAILABLE.to_string())?
+    };
     Ok(AttachmentPreview {
         filename,
         content_type: "application/pdf".into(),
@@ -52,16 +98,123 @@ pub(crate) async fn render_pdf_pages(
     })
 }
 
-/// Run `work` on the blocking pool. Past `limit` the caller gets an error;
-/// the thread may finish later, and the page and pixel caps bound its work.
-async fn bounded<T: Send + 'static>(
-    limit: Duration,
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    let handle = tokio::task::spawn_blocking(move || guard(work));
-    match tokio::time::timeout(limit, handle).await {
-        Ok(Ok(result)) => result,
-        _ => Err(PDF_UNAVAILABLE.to_string()),
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorkerResponse {
+    rendered: Option<RenderedPdf>,
+}
+
+/// The worker reads one bounded PDF from stdin and writes one bounded result.
+/// This runs before Tauri starts when the application uses the private switch.
+pub(crate) fn worker_main() -> i32 {
+    if worker_limits::install().is_err() {
+        return 1;
+    }
+    let mut bytes = Vec::new();
+    let stdin = std::io::stdin();
+    let mut limited = std::io::Read::take(
+        stdin.lock(),
+        crate::commands::attachments::MAX_PREVIEW_BYTES as u64 + 1,
+    );
+    if std::io::Read::read_to_end(&mut limited, &mut bytes).is_err() {
+        return 1;
+    }
+    let rendered = if bytes.len() <= crate::commands::attachments::MAX_PREVIEW_BYTES
+        && bytes.starts_with(b"%PDF-")
+    {
+        guard(|| {
+            render_document_with_deadline(
+                &bytes,
+                MAX_OUTPUT_BYTES,
+                Some(std::time::Instant::now() + PREVIEW_TIMEOUT),
+            )
+        })
+        .ok()
+    } else {
+        None
+    };
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    if serde_json::to_writer(&mut output, &WorkerResponse { rendered }).is_err()
+        || std::io::Write::flush(&mut output).is_err()
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Hold the only worker slot until its child exits, even after caller timeout.
+async fn run_worker_process(
+    mut command: Command,
+    bytes: Vec<u8>,
+    deadline: Instant,
+    slots: &Semaphore,
+) -> Result<Vec<u8>, String> {
+    let _permit = tokio::time::timeout_at(deadline, slots.acquire())
+        .await
+        .map_err(|_| PDF_UNAVAILABLE.to_string())?
+        .map_err(|_| PDF_UNAVAILABLE.to_string())?;
+    command.kill_on_drop(true);
+    let mut child = command.spawn().map_err(|_| PDF_UNAVAILABLE.to_string())?;
+    #[cfg(target_os = "macos")]
+    let pid = child.id().ok_or_else(|| PDF_UNAVAILABLE.to_string())?;
+    let result = tokio::time::timeout_at(deadline, async {
+        let exchange = async {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| PDF_UNAVAILABLE.to_string())?;
+            stdin
+                .write_all(&bytes)
+                .await
+                .map_err(|_| PDF_UNAVAILABLE.to_string())?;
+            drop(stdin);
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| PDF_UNAVAILABLE.to_string())?;
+            let mut output = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let count = stdout
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|_| PDF_UNAVAILABLE.to_string())?;
+                if count == 0 {
+                    break;
+                }
+                if output.len().saturating_add(count) > MAX_WORKER_OUTPUT_BYTES {
+                    return Err(PDF_UNAVAILABLE.to_string());
+                }
+                output.extend_from_slice(&chunk[..count]);
+            }
+            let status = child
+                .wait()
+                .await
+                .map_err(|_| PDF_UNAVAILABLE.to_string())?;
+            if !status.success() {
+                return Err(PDF_UNAVAILABLE.to_string());
+            }
+            Ok(output)
+        };
+        #[cfg(target_os = "macos")]
+        {
+            tokio::select! {
+                result = exchange => result,
+                _ = worker_limits::monitor_memory(pid) => Err(PDF_UNAVAILABLE.to_string()),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        exchange.await
+    })
+    .await;
+    match result {
+        Ok(Ok(output)) => Ok(output),
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(PDF_UNAVAILABLE.to_string())
+        }
     }
 }
 
@@ -70,6 +223,94 @@ pub(crate) fn guard<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, St
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
         Ok(result) => result,
         Err(_) => Err(PDF_UNAVAILABLE.to_string()),
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+mod worker_limits {
+    pub(super) fn install() -> Result<(), ()> {
+        #[cfg(not(target_os = "macos"))]
+        let address_space = libc::rlimit {
+            rlim_cur: 512 * 1024 * 1024,
+            rlim_max: 512 * 1024 * 1024,
+        };
+        let cpu_time = libc::rlimit {
+            rlim_cur: 9,
+            rlim_max: 10,
+        };
+        // The short-lived child alone receives these limits.
+        #[cfg(not(target_os = "macos"))]
+        if unsafe { libc::setrlimit(libc::RLIMIT_AS, &address_space) } != 0 {
+            return Err(());
+        }
+        let cpu_ok = unsafe { libc::setrlimit(libc::RLIMIT_CPU, &cpu_time) } == 0;
+        cpu_ok.then_some(()).ok_or(())
+    }
+
+    /// Darwin rejects RLIMIT_AS; the parent enforces a sampled footprint cap.
+    #[cfg(target_os = "macos")]
+    pub(super) async fn monitor_memory(pid: u32) {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(10));
+        loop {
+            tick.tick().await;
+            let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+            let result = unsafe {
+                libc::proc_pid_rusage(
+                    pid as libc::pid_t,
+                    libc::RUSAGE_INFO_V2,
+                    usage.as_mut_ptr().cast(),
+                )
+            };
+            if result != 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    std::future::pending::<()>().await;
+                }
+                // An unreadable live child cannot be monitored safely.
+                return;
+            }
+            let usage = unsafe { usage.assume_init() };
+            if usage.ri_phys_footprint.max(usage.ri_resident_size) > 512 * 1024 * 1024 {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod worker_limits {
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    pub(super) fn install() -> Result<(), ()> {
+        unsafe {
+            let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).map_err(|_| ())?;
+            let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+                BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                    LimitFlags: JOB_OBJECT_LIMIT_PROCESS_MEMORY
+                        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    ..Default::default()
+                },
+                ProcessMemoryLimit: 512 * 1024 * 1024,
+                ..Default::default()
+            };
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .map_err(|_| ())?;
+            AssignProcessToJobObject(job, GetCurrentProcess()).map_err(|_| ())?;
+            // Keep the raw job handle open; close-on-exit kills this worker.
+        }
+        Ok(())
     }
 }
 
@@ -126,12 +367,22 @@ pub(crate) fn fit_scale(width: f32, height: f32) -> Option<f32> {
 }
 
 /// Render the first pages of a PDF. Encrypted, malformed or empty files error.
+#[cfg(test)]
 pub(crate) fn render_document(bytes: &[u8]) -> Result<RenderedPdf, String> {
-    render_document_within(bytes, MAX_OUTPUT_BYTES)
+    render_document_with_deadline(bytes, MAX_OUTPUT_BYTES, None)
 }
 
-/// Like `render_document`, stopping once the PNG bytes would exceed `budget`.
+#[cfg(test)]
 fn render_document_within(bytes: &[u8], budget: usize) -> Result<RenderedPdf, String> {
+    render_document_with_deadline(bytes, budget, None)
+}
+
+/// Like `render_document`, stopping once PNG bytes hit `budget` or the wall deadline expires.
+fn render_document_with_deadline(
+    bytes: &[u8],
+    budget: usize,
+    deadline: Option<std::time::Instant>,
+) -> Result<RenderedPdf, String> {
     let unavailable = || PDF_UNAVAILABLE.to_string();
     let pdf = Pdf::new(bytes.to_vec()).map_err(|_| unavailable())?;
     let pages = pdf.pages();
@@ -145,6 +396,9 @@ fn render_document_within(bytes: &[u8], budget: usize) -> Result<RenderedPdf, St
     let mut rendered = Vec::with_capacity(page_count.min(MAX_RENDERED_PAGES));
     let mut spent = 0usize;
     for page in pages.iter().take(MAX_RENDERED_PAGES) {
+        if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+            return Err(unavailable());
+        }
         let (width, height) = page.render_dimensions();
         let scale = fit_scale(width, height).ok_or_else(unavailable)?;
         let pixmap = hayro::render(
@@ -191,6 +445,22 @@ mod tests {
     use super::*;
     use crate::commands::attachments::preview_bytes;
     use crate::security::detect_image_mime;
+
+    fn test_worker_command(mode: &str) -> Command {
+        let executable = std::env::current_exe().unwrap();
+        let mut command = Command::new(executable);
+        command
+            .args([
+                "--exact",
+                "pdf_preview::tests::pdf_worker_child_fixture",
+                "--nocapture",
+            ])
+            .env("POSTAL_SNAP_PDF_TEST_CHILD", mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command
+    }
 
     /// A small, valid PDF with one filled rectangle per page.
     fn build_pdf(pages: &[(u32, u32)]) -> Vec<u8> {
@@ -354,14 +624,93 @@ mod tests {
 
     #[tokio::test]
     async fn fm13_work_past_time_limit_is_an_error() {
-        let slow = bounded(Duration::from_millis(20), || {
-            std::thread::sleep(Duration::from_millis(400));
-            Ok(1u8)
-        })
+        let slots = tokio::sync::Semaphore::const_new(1);
+        let slow = run_worker_process(
+            test_worker_command("slow"),
+            Vec::new(),
+            Instant::now() + Duration::from_millis(25),
+            &slots,
+        )
         .await;
-        assert_eq!(slow, Err(PDF_UNAVAILABLE.to_string()));
-        let fast = bounded(Duration::from_secs(5), || Ok(2u8)).await;
-        assert_eq!(fast, Ok(2u8));
+        assert!(slow.is_err());
+        assert_eq!(slots.available_permits(), 1);
+
+        let fast = run_worker_process(
+            test_worker_command("fast"),
+            Vec::new(),
+            Instant::now() + Duration::from_secs(5),
+            &slots,
+        )
+        .await;
+        assert!(fast.is_ok());
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[test]
+    fn pdf_worker_child_fixture() {
+        if std::env::var("POSTAL_SNAP_PDF_TEST_CHILD").as_deref() == Ok("production") {
+            std::process::exit(worker_main());
+        }
+        #[cfg(target_os = "macos")]
+        if std::env::var("POSTAL_SNAP_PDF_TEST_CHILD").as_deref() == Ok("memory") {
+            let bytes = vec![0xA5u8; 600 * 1024 * 1024];
+            std::hint::black_box(&bytes);
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        if matches!(
+            std::env::var("POSTAL_SNAP_PDF_TEST_CHILD").as_deref(),
+            Ok("slow")
+        ) {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+
+    // Failure modes: real worker limits reject every PDF on macOS; an RSS
+    // overrun or deadline leaves a live child or holds the only worker slot.
+    #[tokio::test]
+    async fn audit_real_pdf_worker_renders_with_production_limits() {
+        let slots = Semaphore::const_new(1);
+        let output = run_worker_process(
+            test_worker_command("production"),
+            build_pdf(&[(120, 80)]),
+            Instant::now() + PREVIEW_TIMEOUT,
+            &slots,
+        )
+        .await
+        .expect("production worker must accept a valid PDF");
+        let marker = b"{\"rendered\":";
+        let start = output
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap();
+        let response: WorkerResponse = serde_json::from_slice(&output[start..]).unwrap();
+        let rendered = response.rendered.unwrap();
+        assert_eq!(rendered.page_count, 1);
+        assert_eq!(
+            detect_image_mime(&decode_page(&rendered.pages[0])),
+            Some("image/png")
+        );
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn audit_mac_pdf_worker_memory_overrun_is_killed_and_reaped() {
+        let slots = Semaphore::const_new(1);
+        let started = Instant::now();
+        let result = run_worker_process(
+            test_worker_command("memory"),
+            Vec::new(),
+            Instant::now() + Duration::from_secs(3),
+            &slots,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "memory cap must fire before the deadline"
+        );
+        assert_eq!(slots.available_permits(), 1);
     }
 
     #[test]
@@ -482,5 +831,12 @@ mod tests {
                 "{w}x{h} rendered {pw}x{ph}"
             );
         }
+    }
+
+    #[test]
+    fn expired_deadline_aborts_pdf_page_loop() {
+        let pdf = build_pdf(&[(200, 200), (200, 200)]);
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        assert!(render_document_with_deadline(&pdf, MAX_OUTPUT_BYTES, Some(past)).is_err());
     }
 }
